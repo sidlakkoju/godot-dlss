@@ -1,6 +1,7 @@
 #!/usr/bin/env python
 from misc.utility.scons_hints import *
 
+import glob
 import os
 
 Import("env", "driver_obj")
@@ -9,9 +10,11 @@ sdk = env["dlss_sdk_path"]
 if env["platform"] == "windows":
     lib_folder = os.path.join(sdk, "lib", "Windows_x86_64")
     ngx_library = os.path.join(lib_folder, "x64", "nvsdk_ngx_s.lib")
+    runtimes = {"nvngx_dlss.dll": "nvngx_dlss.dll"}
 else:
     lib_folder = os.path.join(sdk, "lib", "Linux_x86_64")
     ngx_library = os.path.join(lib_folder, "libnvsdk_ngx.a")
+    runtimes = {"libnvidia-ngx-dlss.so": "libnvidia-ngx-dlss.so.*"}
 
 env.Append(LIBS=[env.File(ngx_library)])
 
@@ -22,3 +25,14 @@ else:
     # The SDK's headers don't compile cleanly with Godot's warnings.
     env_dlss.Append(CCFLAGS=["-isystem", os.path.join(sdk, "include")])
 env_dlss.add_source_files(driver_obj, ["dlss.cpp", "ngx_bridge.cpp"])
+
+# DLSS loads its runtime from the executable's folder. Put the runtime and the
+# license it comes with there, ready to run or to copy next to an exported game.
+files = {"NVIDIA-RTX-SDK-LICENSE.txt": os.path.join(sdk, "LICENSE.txt")}
+for name, pattern in runtimes.items():
+    found = glob.glob(os.path.join(lib_folder, "rel", pattern))
+    if len(found) != 1:
+        raise RuntimeError(f'Expected one "{pattern}" in "{os.path.join(lib_folder, "rel")}".')
+    files[name] = found[0]
+for name, source in files.items():
+    env.CommandNoCache("#bin/" + name, source, Copy("$TARGET", "$SOURCE"))
