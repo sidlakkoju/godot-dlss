@@ -15,6 +15,8 @@ else:
     lib_folder = os.path.join(sdk, "lib", "Linux_x86_64")
     ngx_library = os.path.join(lib_folder, "libnvsdk_ngx.a")
     runtimes = {"libnvidia-ngx-dlss.so": "libnvidia-ngx-dlss.so.*"}
+    if env["dlss_frame_generation"]:
+        runtimes["libnvidia-ngx-dlssg.so"] = "libnvidia-ngx-dlssg.so.*"
 
 env.Append(LIBS=[env.File(ngx_library)])
 
@@ -25,6 +27,8 @@ else:
     # The SDK's headers don't compile cleanly with Godot's warnings.
     env_dlss.Append(CCFLAGS=["-isystem", os.path.join(sdk, "include")])
 env_dlss.add_source_files(driver_obj, ["dlss.cpp", "ngx_bridge.cpp"])
+if env["dlss_frame_generation"]:
+    env_dlss.add_source_files(driver_obj, ["fg_ngx.cpp", "fg_present.cpp", "frame_generation.cpp"])
 
 # DLSS loads its runtime from the executable's folder. Put the runtime and the
 # license it comes with there, ready to run or to copy next to an exported game.

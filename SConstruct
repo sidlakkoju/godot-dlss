@@ -215,6 +215,11 @@ opts.Add(
         False,
     )
 )
+opts.Add(
+    BoolVariable(
+        "dlss_frame_generation", "Add experimental 2x DLSS Frame Generation (Linux only, requires `dlss=yes`)", False
+    )
+)
 opts.Add(("dlss_sdk_path", "Path to the NVIDIA DLSS SDK", os.path.join("bin", "build_deps", "dlss")))
 opts.Add(BoolVariable("accesskit", "Enable the AccessKit driver for screen reader support", True))
 opts.Add(BoolVariable("angle", "Enable the ANGLE rendering driver for OpenGL ES 3.0 on supported platforms", True))
@@ -757,6 +762,14 @@ if env["dlss"]:
         )
         Exit(255)
     env.Append(CPPDEFINES=["DLSS_ENABLED"])
+    if env["dlss_frame_generation"]:
+        if env["platform"] != "linuxbsd":
+            print_error("DLSS Frame Generation is experimental and has only been tested on Linux.")
+            Exit(255)
+        env.Append(CPPDEFINES=["DLSS_FRAME_GENERATION_ENABLED"])
+elif env["dlss_frame_generation"]:
+    print_error("`dlss_frame_generation=yes` requires `dlss=yes`.")
+    Exit(255)
 
 platform_string = env["platform"]
 if env.get("simulator"):

@@ -53,6 +53,11 @@ public:
 	static NVSDK_NGX_Resource_VK resource(const Image &image, bool writable = false);
 	static bool requested();
 	static void disable();
+#ifdef DLSS_FRAME_GENERATION_ENABLED
+	static bool generate();
+	static void disable_generation();
+	NVSDK_NGX_Parameter *capabilities() const { return caps; }
+#endif
 	// Query before instance creation with two null handles, then again before
 	// device creation with both handles. Copy the SDK-owned names immediately.
 	static bool extensions(VkInstance instance, VkPhysicalDevice physical_device,

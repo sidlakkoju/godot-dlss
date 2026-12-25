@@ -234,9 +234,9 @@
 			<return type="Dictionary" />
 			<description>
 				Returns the state of NVIDIA DLSS, which can take the place of FSR 2 in the Forward+ renderer when [member ProjectSettings.rendering/dlss/enabled] is [code]true[/code]. The dictionary contains the following keys:
-				- [code]available[/code]: Bitmask of the effects this build, graphics card and driver support. [code]1[/code] is Super Resolution.
+				- [code]available[/code]: Bitmask of the effects this build, graphics card and driver support. [code]1[/code] is Super Resolution and [code]2[/code] is the experimental Frame Generation.
 				- [code]requested[/code]: Bitmask of the effects last selected with [method dlss_set_mode].
-				- [code]active[/code]: Bitmask of the effects used in the last presented frame. If this doesn't include a requested effect, the frame fell back to FSR 2.
+				- [code]active[/code]: Bitmask of the effects used in the last presented frame. If this doesn't include a requested effect, the frame fell back to FSR 2 or was presented without a generated frame.
 				- [code]presented_frames[/code]: Number of frames presented since startup, including generated ones.
 				- [code]generated_frames[/code]: Number of generated frames presented since startup.
 				All values are [code]0[/code] in builds without DLSS support.

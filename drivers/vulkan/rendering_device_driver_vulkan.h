@@ -444,6 +444,9 @@ public:
 
 private:
 	struct SwapChain {
+#ifdef DLSS_FRAME_GENERATION_ENABLED
+		VkExtent2D fg_extent{};
+#endif
 		VkSwapchainKHR vk_swapchain = VK_NULL_HANDLE;
 		RenderingContextDriver::SurfaceID surface = RenderingContextDriver::SurfaceID();
 		VkFormat format = VK_FORMAT_UNDEFINED;

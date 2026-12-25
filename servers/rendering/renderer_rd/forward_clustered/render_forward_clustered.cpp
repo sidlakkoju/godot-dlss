@@ -49,6 +49,9 @@
 #include "modules/texture_streaming/texture_streaming.h"
 #endif
 
+#ifdef DLSS_FRAME_GENERATION_ENABLED
+#include "drivers/vulkan/dlss/frame_generation.h"
+#endif
 
 using namespace RendererSceneRenderImplementation;
 
@@ -2659,6 +2662,13 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 		RENDER_TIMESTAMP("Tonemap");
 
 		_render_buffers_post_process_and_tonemap(p_render_data);
+#ifdef DLSS_FRAME_GENERATION_ENABLED
+		if (NgxBridge::generate() && rb->get_view_count() == 1) {
+			const auto *cam = p_render_data->scene_data;
+			FrameGeneration::scene(RendererRD::TextureStorage::get_singleton()->render_target_get_rd_texture(rb->get_render_target()),
+					RSG::rasterizer->get_frame_number(), cam->cam_projection, cam->prev_cam_projection, cam->cam_transform, cam->prev_cam_transform);
+		}
+#endif
 	}
 
 	if (rb_data.is_valid()) {

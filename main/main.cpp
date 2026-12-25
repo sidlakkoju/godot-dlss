@@ -2402,6 +2402,7 @@ Error Main::setup(const char *execpath, int argc, char *argv[], bool p_second_ph
 	// Read while the Vulkan instance and device are created, before the rendering server's own settings.
 	GLOBAL_DEF_RST("rendering/dlss/enabled", false);
 	GLOBAL_DEF_RST("rendering/dlss/project_id", "");
+	GLOBAL_DEF_RST("rendering/dlss/experimental_frame_generation", false);
 
 	{
 		// GL Compatibility driver overrides per platform.

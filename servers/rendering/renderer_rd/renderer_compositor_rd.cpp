@@ -40,6 +40,9 @@
 #include "servers/rendering/renderer_rd/forward_mobile/render_forward_mobile.h"
 #include "servers/rendering/rendering_server_types.h"
 
+#ifdef DLSS_FRAME_GENERATION_ENABLED
+#include "drivers/vulkan/dlss/frame_generation.h"
+#endif
 
 void RendererCompositorRD::blit_render_targets_to_screen(DisplayServerEnums::WindowID p_screen, const RenderingServerTypes::BlitToScreen *p_render_targets, int p_amount) {
 	Error err = RD::get_singleton()->screen_prepare_for_drawing(p_screen);
@@ -48,6 +51,11 @@ void RendererCompositorRD::blit_render_targets_to_screen(DisplayServerEnums::Win
 		return;
 	}
 
+#ifdef DLSS_FRAME_GENERATION_ENABLED
+	if (NgxBridge::generate() && p_amount == 1 && !p_render_targets[0].lens_distortion.apply && !p_render_targets[0].multi_view.use_layer) {
+		FrameGeneration::composite(texture_storage->render_target_get_rd_texture(p_render_targets[0].render_target), get_frame_number());
+	}
+#endif
 
 	BlitPipelines blit_pipelines = _get_blit_pipelines_for_format(RD::get_singleton()->screen_get_framebuffer_format(p_screen));
 

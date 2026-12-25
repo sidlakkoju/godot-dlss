@@ -39,6 +39,9 @@
 #include "drivers/vulkan/dlss/dlss.h"
 #include "drivers/vulkan/dlss/ngx_bridge.h"
 #endif
+#ifdef DLSS_FRAME_GENERATION_ENABLED
+#include "drivers/vulkan/dlss/fg_present.h"
+#endif
 
 #include <thirdparty/misc/smolv.h>
 
@@ -633,12 +636,30 @@ Error RenderingDeviceDriverVulkan::_initialize_device_extensions() {
 
 	_register_requested_device_extension(VK_KHR_DRIVER_PROPERTIES_EXTENSION_NAME, false);
 
+#ifdef DLSS_FRAME_GENERATION_ENABLED
+	if (FgPresent::measure()) {
+		_register_requested_device_extension(VK_KHR_PRESENT_ID_EXTENSION_NAME, false);
+		_register_requested_device_extension(VK_KHR_PRESENT_WAIT_EXTENSION_NAME, false);
+	}
+#endif
 #ifdef DLSS_ENABLED
 	uint32_t ngx_count = 0;
 	const VkExtensionProperties *ngx_extensions = nullptr;
 	if (NgxBridge::requested() && NgxBridge::extensions(context_driver->instance_get(), physical_device, ngx_count, ngx_extensions)) {
 		for (uint32_t i = 0; i < ngx_count; ++i) {
 			const char *name = ngx_extensions[i].extensionName;
+			if (!requested_device_extensions.has(name)) {
+				_register_requested_device_extension(name, false);
+			}
+		}
+	}
+#endif
+#ifdef DLSS_FRAME_GENERATION_ENABLED
+	uint32_t fg_count = 0;
+	const VkExtensionProperties *fg_extensions = nullptr;
+	if (NgxBridge::generate() && NgxBridge::extensions(context_driver->instance_get(), physical_device, fg_count, fg_extensions, true)) {
+		for (uint32_t i = 0; i < fg_count; ++i) {
+			const char *name = fg_extensions[i].extensionName;
 			if (!requested_device_extensions.has(name)) {
 				_register_requested_device_extension(name, false);
 			}
@@ -705,6 +726,14 @@ Error RenderingDeviceDriverVulkan::_initialize_device_extensions() {
 	for (uint32_t i = 0; i < ngx_count; ++i) {
 		if (!enabled_device_extension_names.has(ngx_extensions[i].extensionName)) {
 			NgxBridge::disable();
+			break;
+		}
+	}
+#endif
+#ifdef DLSS_FRAME_GENERATION_ENABLED
+	for (uint32_t i = 0; i < fg_count; ++i) {
+		if (!enabled_device_extension_names.has(fg_extensions[i].extensionName)) {
+			NgxBridge::disable_generation();
 			break;
 		}
 	}
@@ -1548,6 +1577,21 @@ Error RenderingDeviceDriverVulkan::_initialize_device(const LocalVector<VkDevice
 		}
 	}
 
+#ifdef DLSS_FRAME_GENERATION_ENABLED
+	VkPhysicalDevicePresentIdFeaturesKHR present_id{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR };
+	VkPhysicalDevicePresentWaitFeaturesKHR present_wait{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_FEATURES_KHR };
+	if (FgPresent::measure() && enabled_device_extension_names.has(VK_KHR_PRESENT_ID_EXTENSION_NAME) &&
+			enabled_device_extension_names.has(VK_KHR_PRESENT_WAIT_EXTENSION_NAME) && vkGetPhysicalDeviceFeatures2) {
+		VkPhysicalDeviceFeatures2 features{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 };
+		features.pNext = &present_id;
+		present_id.pNext = &present_wait;
+		vkGetPhysicalDeviceFeatures2(physical_device, &features);
+		if (present_id.presentId && present_wait.presentWait) {
+			present_wait.pNext = create_info_next;
+			create_info_next = &present_id;
+		}
+	}
+#endif
 
 	VkDeviceCreateInfo create_info = {};
 	create_info.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
@@ -1613,6 +1657,11 @@ Error RenderingDeviceDriverVulkan::_initialize_device(const LocalVector<VkDevice
 		}
 	}
 
+#ifdef DLSS_FRAME_GENERATION_ENABLED
+	if (present_id.presentId && present_wait.presentWait) {
+		FgPresent::enable_wait(vk_device);
+	}
+#endif
 
 	return OK;
 }
@@ -3293,6 +3342,9 @@ Error RenderingDeviceDriverVulkan::command_queue_execute_and_present(CommandQueu
 	Queue &device_queue = queue_families[command_queue->queue_family][command_queue->queue_index];
 	Fence *fence = (Fence *)(p_cmd_fence.id);
 	VkFence vk_fence = (fence != nullptr) ? fence->vk_fence : VK_NULL_HANDLE;
+#ifdef DLSS_FRAME_GENERATION_ENABLED
+	VkImage mid = VK_NULL_HANDLE;
+#endif
 
 	thread_local LocalVector<VkSemaphore> wait_semaphores;
 	thread_local LocalVector<VkPipelineStageFlags> wait_semaphores_stages;
@@ -3351,6 +3403,12 @@ Error RenderingDeviceDriverVulkan::command_queue_execute_and_present(CommandQueu
 			signal_semaphores.push_back(semaphore);
 		}
 
+#ifdef DLSS_FRAME_GENERATION_ENABLED
+		if (NgxBridge::generate() && p_swap_chains.size() == 1 && !command_buffers.is_empty()) {
+			const SwapChain *sc = (const SwapChain *)p_swap_chains[0].id;
+			mid = FgPresent::consume(sc->fg_extent);
+		}
+#endif
 
 		VkSubmitInfo submit_info = {};
 		submit_info.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
@@ -3422,9 +3480,28 @@ Error RenderingDeviceDriverVulkan::command_queue_execute_and_present(CommandQueu
 			err = device_functions.QueuePresentKHR(device_queue.queue, &present_info);
 		}
 #else
+#ifdef DLSS_FRAME_GENERATION_ENABLED
+		VkResult interpolation = VK_NOT_READY;
+		if (mid) {
+			const SwapChain *sc = (const SwapChain *)p_swap_chains[0].id;
+			interpolation = FgPresent::midpoint(vk_device, physical_device, command_queue->queue_family, device_queue.queue,
+					sc->vk_swapchain, sc->images.ptr(), sc->present_semaphores.ptr(), sc->format, sc->fg_extent, mid);
+		}
+		if (FgPresent::measure()) {
+			err = FgPresent::present(device_queue.queue, present_info, false);
+		} else {
+			err = device_functions.QueuePresentKHR(device_queue.queue, &present_info);
+		}
+		const bool real = err == VK_SUCCESS || err == VK_SUBOPTIMAL_KHR;
+		DLSS::presented(real, interpolation == VK_SUCCESS || interpolation == VK_SUBOPTIMAL_KHR);
+		if (real && interpolation < 0) {
+			results[0] = err = interpolation;
+		}
+#else
 		err = device_functions.QueuePresentKHR(device_queue.queue, &present_info);
 #ifdef DLSS_ENABLED
 		DLSS::presented(err == VK_SUCCESS || err == VK_SUBOPTIMAL_KHR, false);
+#endif
 #endif
 #endif
 
@@ -3719,6 +3796,14 @@ bool RenderingDeviceDriverVulkan::_determine_swap_chain_format(RenderingContextD
 }
 
 void RenderingDeviceDriverVulkan::_swap_chain_release(SwapChain *swap_chain) {
+#ifdef DLSS_FRAME_GENERATION_ENABLED
+	if (swap_chain->vk_swapchain) {
+		if (VkQueue queue = FgPresent::owner(swap_chain->vk_swapchain)) {
+			wait_for_queue_idle(queue);
+			FgPresent::shutdown(swap_chain->vk_swapchain);
+		}
+	}
+#endif
 	// Destroy views and framebuffers associated to the swapchain's images.
 	for (FramebufferID framebuffer : swap_chain->framebuffers) {
 		framebuffer_free(framebuffer);
@@ -3925,6 +4010,21 @@ Error RenderingDeviceDriverVulkan::swap_chain_resize(CommandQueueID p_cmd_queue,
 	swap_create_info.imageExtent = extent;
 	swap_create_info.imageArrayLayers = 1;
 	swap_create_info.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+#ifdef DLSS_FRAME_GENERATION_ENABLED
+	// Keep one extra image available for live 2x toggles. The generated
+	// frame can then be presented while the original is still acquired.
+	const uint32_t minimum = surface_capabilities.minImageCount;
+	const uint32_t maximum = surface_capabilities.maxImageCount;
+	swap_chain->fg_extent = {};
+	if (NgxBridge::generate() && (!maximum || maximum > minimum) &&
+			(surface_capabilities.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_DST_BIT) &&
+			(format == VK_FORMAT_B8G8R8A8_UNORM || format == VK_FORMAT_R8G8B8A8_UNORM) &&
+			color_space == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR && surface_transform_bits == VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR) {
+		swap_create_info.minImageCount = MAX(desired_swapchain_images, minimum + 1);
+		swap_create_info.imageUsage |= VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+		swap_chain->fg_extent = extent;
+	}
+#endif
 	swap_create_info.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
 	swap_create_info.preTransform = surface_transform_bits;
 	switch (swap_create_info.preTransform) {
@@ -4085,6 +4185,9 @@ Error RenderingDeviceDriverVulkan::swap_chain_resize(CommandQueueID p_cmd_queue,
 		swap_chain->present_semaphores.push_back(vk_semaphore);
 	}
 
+#ifdef DLSS_FRAME_GENERATION_ENABLED
+	FgPresent::configure(swap_chain->fg_extent);
+#endif
 	// Once everything's been created correctly, indicate the surface no longer needs to be resized.
 	context_driver->surface_set_needs_resize(swap_chain->surface, false);
 

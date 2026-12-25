@@ -31,6 +31,10 @@
 #include "dlss.h"
 
 #include "ngx_bridge.h"
+#ifdef DLSS_FRAME_GENERATION_ENABLED
+#include "fg_present.h"
+#include "frame_generation.h"
+#endif
 
 #include "drivers/vulkan/rendering_device_driver_vulkan.h"
 
@@ -49,6 +53,9 @@ struct Dispatch {
 NgxBridge bridge;
 bool initialized = false;
 constexpr int SR = DLSS::SUPER_RESOLUTION;
+#ifdef DLSS_FRAME_GENERATION_ENABLED
+constexpr int FG = DLSS::FRAME_GENERATION;
+#endif
 // Only the script-facing counters and masks cross threads. Take one snapshot at
 // frame start so a menu change cannot split motion, resolve and presentation.
 std::atomic_int supported{ 0 }, wanted{ 0 }, active{ 0 };
@@ -81,6 +88,11 @@ void evaluate(RDD *, RDD::CommandBufferID id, void *) {
 }
 
 int available() {
+#ifdef DLSS_FRAME_GENERATION_ENABLED
+	if (!NgxBridge::generate()) {
+		return supported.load() & SR;
+	}
+#endif
 	return supported.load();
 }
 } // namespace
@@ -118,6 +130,10 @@ bool DLSS::initialize() {
 		return false;
 	}
 	supported = SR;
+#ifdef DLSS_FRAME_GENERATION_ENABLED
+	// Only on request. It adds latency and is experimental.
+	supported |= FG;
+#endif
 	set_mode(SR);
 	return true;
 }
@@ -125,6 +141,10 @@ bool DLSS::initialize() {
 void DLSS::begin_frame() {
 	mode = wanted.load() & available();
 	resolved = false;
+#ifdef DLSS_FRAME_GENERATION_ENABLED
+	// A dropped present or a switch to native TAA must never reuse a mid-frame.
+	FgPresent::ready(VK_NULL_HANDLE, {});
+#endif
 }
 
 void DLSS::presented(bool p_real, bool p_generated) {
@@ -132,6 +152,12 @@ void DLSS::presented(bool p_real, bool p_generated) {
 	// camera cuts and resizes. This cannot measure physical scanout.
 	presents.fetch_add(int(p_real) + int(p_generated), std::memory_order_relaxed);
 	int effects = p_real && resolved ? SR : 0;
+#ifdef DLSS_FRAME_GENERATION_ENABLED
+	if (p_generated) {
+		midpoints.fetch_add(1, std::memory_order_relaxed);
+		effects |= FG;
+	}
+#endif
 	active = effects;
 }
 
@@ -168,6 +194,11 @@ void DLSS::upscale(RendererRD::FSR2Effect *p_fsr2, RendererRD::FSR2Effect::Param
 			return;
 		}
 	}
+#ifdef DLSS_FRAME_GENERATION_ENABLED
+	if (mode & FG) {
+		FrameGeneration::begin(bridge.capabilities(), p_params, p_target, p_frame, p_cut || new_history);
+	}
+#endif
 	last_output = p_params.output;
 	last_frame = p_frame;
 	last_mode = mode;
@@ -196,6 +227,9 @@ void DLSS::upscale(RendererRD::FSR2Effect *p_fsr2, RendererRD::FSR2Effect::Param
 
 void DLSS::shutdown() {
 	if (initialized) {
+#ifdef DLSS_FRAME_GENERATION_ENABLED
+		FrameGeneration::shutdown();
+#endif
 		bridge.shutdown();
 		initialized = false;
 	}

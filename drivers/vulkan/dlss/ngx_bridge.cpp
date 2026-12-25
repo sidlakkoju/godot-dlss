@@ -36,6 +36,9 @@
 #include "core/os/os.h"
 #include "core/version.h"
 
+#ifdef DLSS_FRAME_GENERATION_ENABLED
+#include <nvsdk_ngx_defs_dlssg.h>
+#endif
 #include <nvsdk_ngx_helpers.h>
 #include <nvsdk_ngx_helpers_vk.h>
 
@@ -50,6 +53,9 @@ namespace {
 // Used by projects that don't set their own.
 constexpr const char *default_project_id = "f7fa4fdf-d519-4436-bb7b-cda55c7df26f";
 std::atomic_bool unavailable{ false };
+#ifdef DLSS_FRAME_GENERATION_ENABLED
+std::atomic_bool generation_disabled{ false };
+#endif
 constexpr auto quality = NVSDK_NGX_PerfQuality_Value_MaxQuality;
 
 bool check(NVSDK_NGX_Result result, const char *operation) {
@@ -189,6 +195,21 @@ void NgxBridge::disable() {
 	}
 }
 
+#ifdef DLSS_FRAME_GENERATION_ENABLED
+bool NgxBridge::generate() {
+	static const bool enabled = []() {
+		const String setting = OS::get_singleton()->get_environment("GODOT_DLSS_FRAME_GENERATION");
+		return setting.is_empty() ? bool(GLOBAL_GET("rendering/dlss/experimental_frame_generation")) : setting == "1";
+	}();
+	return enabled && requested() && !generation_disabled;
+}
+
+void NgxBridge::disable_generation() {
+	if (!generation_disabled.exchange(true)) {
+		error("Frame generation unavailable. Keeping real frames");
+	}
+}
+#endif
 
 bool NgxBridge::extensions(VkInstance instance, VkPhysicalDevice physical_device,
 		uint32_t &count, const VkExtensionProperties *&properties, bool generation) {
@@ -202,6 +223,11 @@ bool NgxBridge::extensions(VkInstance instance, VkPhysicalDevice physical_device
 		}
 	}
 	auto info = config().discovery;
+#ifdef DLSS_FRAME_GENERATION_ENABLED
+	if (generation) {
+		info.FeatureID = NVSDK_NGX_Feature_FrameGeneration;
+	}
+#endif
 	if (!info.FeatureInfo) {
 		disable();
 		return false;
@@ -212,6 +238,12 @@ bool NgxBridge::extensions(VkInstance instance, VkPhysicalDevice physical_device
 			: NVSDK_NGX_VULKAN_GetFeatureInstanceExtensionRequirements(&info, &count, &names);
 	if (!check(result, instance ? "Device extension query" : "Instance extension query") || (count && !names)) {
 		count = 0;
+#ifdef DLSS_FRAME_GENERATION_ENABLED
+		if (generation) {
+			disable_generation();
+			return false;
+		}
+#endif
 		disable();
 		return false;
 	}
@@ -232,6 +264,12 @@ bool NgxBridge::init(VkInstance instance, VkPhysicalDevice physical_device, VkDe
 		shutdown();
 		return false;
 	}
+#ifdef DLSS_FRAME_GENERATION_ENABLED
+	unsigned fg = 0;
+	if (generate() && (NVSDK_NGX_FAILED(NVSDK_NGX_Parameter_GetUI(caps, NVSDK_NGX_Parameter_FrameGeneration_Available, &fg)) || !fg)) {
+		disable_generation();
+	}
+#endif
 	return true;
 }
 

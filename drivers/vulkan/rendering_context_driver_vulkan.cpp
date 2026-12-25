@@ -475,6 +475,18 @@ Error RenderingContextDriverVulkan::_initialize_instance_extensions() {
 		}
 	}
 #endif
+#ifdef DLSS_FRAME_GENERATION_ENABLED
+	uint32_t fg_count = 0;
+	const VkExtensionProperties *fg_extensions = nullptr;
+	if (NgxBridge::generate() && NgxBridge::extensions(nullptr, nullptr, fg_count, fg_extensions, true)) {
+		for (uint32_t i = 0; i < fg_count; ++i) {
+			const char *name = fg_extensions[i].extensionName;
+			if (!requested_instance_extensions.has(name)) {
+				_register_requested_instance_extension(name, false);
+			}
+		}
+	}
+#endif
 
 	// Load instance extensions that are available.
 	uint32_t instance_extension_count = 0;
@@ -507,6 +519,14 @@ Error RenderingContextDriverVulkan::_initialize_instance_extensions() {
 	for (uint32_t i = 0; i < ngx_count; ++i) {
 		if (!enabled_instance_extension_names.has(ngx_extensions[i].extensionName)) {
 			NgxBridge::disable();
+			break;
+		}
+	}
+#endif
+#ifdef DLSS_FRAME_GENERATION_ENABLED
+	for (uint32_t i = 0; i < fg_count; ++i) {
+		if (!enabled_instance_extension_names.has(fg_extensions[i].extensionName)) {
+			NgxBridge::disable_generation();
 			break;
 		}
 	}
