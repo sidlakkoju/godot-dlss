@@ -230,6 +230,26 @@
 				Create a new local [RenderingDevice]. This is most useful for performing compute operations on the GPU independently from the rest of the engine.
 			</description>
 		</method>
+		<method name="dlss_get_status" qualifiers="static">
+			<return type="Dictionary" />
+			<description>
+				Returns the state of NVIDIA DLSS, which can take the place of FSR 2 in the Forward+ renderer when [member ProjectSettings.rendering/dlss/enabled] is [code]true[/code]. The dictionary contains the following keys:
+				- [code]available[/code]: Bitmask of the effects this build, graphics card and driver support. [code]1[/code] is Super Resolution.
+				- [code]requested[/code]: Bitmask of the effects last selected with [method dlss_set_mode].
+				- [code]active[/code]: Bitmask of the effects used in the last presented frame. If this doesn't include a requested effect, the frame fell back to FSR 2.
+				- [code]presented_frames[/code]: Number of frames presented since startup, including generated ones.
+				- [code]generated_frames[/code]: Number of generated frames presented since startup.
+				All values are [code]0[/code] in builds without DLSS support.
+			</description>
+		</method>
+		<method name="dlss_set_mode" qualifiers="static">
+			<return type="void" />
+			<param index="0" name="mask" type="int" />
+			<description>
+				Selects the DLSS effects to use from the next frame on, as a bitmask of the values described in [method dlss_get_status]. Effects that aren't available are ignored. [code]0[/code] returns to FSR 2.
+				Super Resolution is selected at startup if it is available. It replaces FSR 2 in a [Viewport] whose [member Viewport.scaling_3d_mode] is [constant Viewport.SCALING_3D_MODE_FSR2] and whose [member Viewport.scaling_3d_scale] is two thirds ([code]0.6667[/code]).
+			</description>
+		</method>
 		<method name="draw_command_begin_label">
 			<return type="void" />
 			<param index="0" name="name" type="String" />

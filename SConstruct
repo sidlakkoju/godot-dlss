@@ -208,6 +208,14 @@ opts.Add(BoolVariable("opengl3", "Enable the OpenGL/GLES3 rendering driver", Tru
 opts.Add(BoolVariable("d3d12", "Enable the Direct3D 12 rendering driver on supported platforms", False))
 opts.Add(BoolVariable("metal", "Enable the Metal rendering driver on supported platforms (Apple arm64 only)", False))
 opts.Add(BoolVariable("use_volk", "Use the volk library to load the Vulkan loader dynamically", True))
+opts.Add(
+    BoolVariable(
+        "dlss",
+        "Enable NVIDIA DLSS Super Resolution in the Vulkan driver (Windows and Linux on x86_64, needs `misc/scripts/install_dlss_sdk.py`)",
+        False,
+    )
+)
+opts.Add(("dlss_sdk_path", "Path to the NVIDIA DLSS SDK", os.path.join("bin", "build_deps", "dlss")))
 opts.Add(BoolVariable("accesskit", "Enable the AccessKit driver for screen reader support", True))
 opts.Add(BoolVariable("angle", "Enable the ANGLE rendering driver for OpenGL ES 3.0 on supported platforms", True))
 opts.Add(BoolVariable("sdl", "Enable the SDL3 input driver", True))
@@ -730,6 +738,25 @@ if not env["rendering_device"] or not (env["forward_mobile_renderer"] or env["fo
 # Must happen after the flags' definition, as configure is when most flags
 # are actually handled to change compile options, etc.
 detect.configure(env)
+
+if env["dlss"]:
+    if env["platform"] not in ["linuxbsd", "windows"] or env["arch"] != "x86_64":
+        print_error("DLSS is only available on Windows and Linux with `arch=x86_64`.")
+        Exit(255)
+    if not env["vulkan"] or not env["use_volk"] or not env["forward_plus_renderer"]:
+        print_error("DLSS requires `vulkan=yes`, `use_volk=yes` and `forward_plus_renderer=yes`.")
+        Exit(255)
+    if env["platform"] == "windows" and (not env.msvc or not env["use_static_cpp"] or env["debug_crt"]):
+        print_error("DLSS on Windows requires MSVC, `use_static_cpp=yes` and `debug_crt=no` to match NVIDIA's library.")
+        Exit(255)
+    env["dlss_sdk_path"] = os.path.abspath(env["dlss_sdk_path"])
+    if not os.path.isfile(os.path.join(env["dlss_sdk_path"], "include", "nvsdk_ngx.h")):
+        print_error(
+            f'The NVIDIA DLSS SDK was not found in "{env["dlss_sdk_path"]}".\n'
+            "Download it with `python misc/scripts/install_dlss_sdk.py`, or set `dlss_sdk_path`."
+        )
+        Exit(255)
+    env.Append(CPPDEFINES=["DLSS_ENABLED"])
 
 platform_string = env["platform"]
 if env.get("simulator"):

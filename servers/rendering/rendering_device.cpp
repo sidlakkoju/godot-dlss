@@ -39,6 +39,7 @@
 #include "core/os/os.h"
 #include "core/profiling/profiling.h"
 #include "core/templates/fixed_vector.h"
+#include "drivers/vulkan/dlss/dlss.h"
 #include "servers/rendering/renderer_rd/uniform_set_cache_rd.h"
 #include "servers/rendering/rendering_device_binds.h"
 #include "servers/rendering/rendering_shader_container.h"
@@ -9138,6 +9139,10 @@ void RenderingDevice::finalize() {
 		_flush_and_stall_for_all_frames(false);
 	}
 
+	if (this == get_singleton()) {
+		DLSS::shutdown();
+	}
+
 	// Wait for transfer workers to finish.
 	_submit_transfer_workers();
 	_wait_for_transfer_workers();
@@ -9472,6 +9477,10 @@ void RenderingDevice::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_captured_timestamp_name", "index"), &RenderingDevice::get_captured_timestamp_name);
 
 	ClassDB::bind_method(D_METHOD("has_feature", "feature"), &RenderingDevice::has_feature);
+
+	ClassDB::bind_static_method("RenderingDevice", D_METHOD("dlss_get_status"), &DLSS::get_status);
+	ClassDB::bind_static_method("RenderingDevice", D_METHOD("dlss_set_mode", "mask"), &DLSS::set_mode);
+
 	ClassDB::bind_method(D_METHOD("limit_get", "limit"), &RenderingDevice::limit_get);
 	ClassDB::bind_method(D_METHOD("get_frame_delay"), &RenderingDevice::get_frame_delay);
 	ClassDB::bind_method(D_METHOD("submit"), &RenderingDevice::submit);

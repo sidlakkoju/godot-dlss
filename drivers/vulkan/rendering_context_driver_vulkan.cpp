@@ -37,6 +37,9 @@
 #include "core/version.h"
 #include "drivers/vulkan/rendering_device_driver_vulkan.h"
 #include "drivers/vulkan/vulkan_hooks.h"
+#ifdef DLSS_ENABLED
+#include "drivers/vulkan/dlss/ngx_bridge.h"
+#endif
 
 #ifndef DEV_ENABLED
 #include "core/os/os.h"
@@ -460,6 +463,19 @@ Error RenderingContextDriverVulkan::_initialize_instance_extensions() {
 		_register_requested_instance_extension(VK_EXT_DEBUG_UTILS_EXTENSION_NAME, false);
 	}
 
+#ifdef DLSS_ENABLED
+	uint32_t ngx_count = 0;
+	const VkExtensionProperties *ngx_extensions = nullptr;
+	if (NgxBridge::requested() && NgxBridge::extensions(nullptr, nullptr, ngx_count, ngx_extensions)) {
+		for (uint32_t i = 0; i < ngx_count; ++i) {
+			const char *name = ngx_extensions[i].extensionName;
+			if (!requested_instance_extensions.has(name)) {
+				_register_requested_instance_extension(name, false);
+			}
+		}
+	}
+#endif
+
 	// Load instance extensions that are available.
 	uint32_t instance_extension_count = 0;
 	VkResult err = vkEnumerateInstanceExtensionProperties(nullptr, &instance_extension_count, nullptr);
@@ -486,6 +502,15 @@ Error RenderingContextDriverVulkan::_initialize_instance_extensions() {
 			enabled_instance_extension_names.insert(extension_name);
 		}
 	}
+
+#ifdef DLSS_ENABLED
+	for (uint32_t i = 0; i < ngx_count; ++i) {
+		if (!enabled_instance_extension_names.has(ngx_extensions[i].extensionName)) {
+			NgxBridge::disable();
+			break;
+		}
+	}
+#endif
 
 	// Now check our requested extensions.
 	for (KeyValue<CharString, bool> &requested_extension : requested_instance_extensions) {

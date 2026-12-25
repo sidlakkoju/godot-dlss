@@ -414,6 +414,24 @@ private:
 	};
 
 public:
+#ifdef DLSS_ENABLED
+	bool wait_for_queue_idle(VkQueue p_queue) {
+		for (TightLocalVector<Queue> &family : queue_families) {
+			for (Queue &queue : family) {
+				if (queue.queue == p_queue) {
+					MutexLock lock(queue.submit_mutex);
+					return vkQueueWaitIdle(p_queue) == VK_SUCCESS;
+				}
+			}
+		}
+		return false;
+	}
+
+	static VkCommandBuffer get_vk_command_buffer(CommandBufferID p_id) {
+		return reinterpret_cast<CommandBufferInfo *>(p_id.id)->vk_command_buffer;
+	}
+#endif
+
 	virtual CommandBufferID command_buffer_create(CommandPoolID p_cmd_pool) override final;
 	virtual bool command_buffer_begin(CommandBufferID p_cmd_buffer) override final;
 	virtual bool command_buffer_begin_secondary(CommandBufferID p_cmd_buffer, RenderPassID p_render_pass, uint32_t p_subpass, FramebufferID p_framebuffer) override final;

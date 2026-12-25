@@ -1,0 +1,24 @@
+#!/usr/bin/env python
+from misc.utility.scons_hints import *
+
+import os
+
+Import("env", "driver_obj")
+
+sdk = env["dlss_sdk_path"]
+if env["platform"] == "windows":
+    lib_folder = os.path.join(sdk, "lib", "Windows_x86_64")
+    ngx_library = os.path.join(lib_folder, "x64", "nvsdk_ngx_s.lib")
+else:
+    lib_folder = os.path.join(sdk, "lib", "Linux_x86_64")
+    ngx_library = os.path.join(lib_folder, "libnvsdk_ngx.a")
+
+env.Append(LIBS=[env.File(ngx_library)])
+
+env_dlss = env.Clone()
+if env.msvc:
+    env_dlss.Append(CPPPATH=[os.path.join(sdk, "include")])
+else:
+    # The SDK's headers don't compile cleanly with Godot's warnings.
+    env_dlss.Append(CCFLAGS=["-isystem", os.path.join(sdk, "include")])
+env_dlss.add_source_files(driver_obj, ["dlss.cpp", "ngx_bridge.cpp"])

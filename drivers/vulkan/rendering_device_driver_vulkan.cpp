@@ -35,6 +35,10 @@
 #include "core/os/os.h"
 #include "core/templates/fixed_vector.h"
 #include "drivers/vulkan/vulkan_hooks.h"
+#ifdef DLSS_ENABLED
+#include "drivers/vulkan/dlss/dlss.h"
+#include "drivers/vulkan/dlss/ngx_bridge.h"
+#endif
 
 #include <thirdparty/misc/smolv.h>
 
@@ -629,6 +633,19 @@ Error RenderingDeviceDriverVulkan::_initialize_device_extensions() {
 
 	_register_requested_device_extension(VK_KHR_DRIVER_PROPERTIES_EXTENSION_NAME, false);
 
+#ifdef DLSS_ENABLED
+	uint32_t ngx_count = 0;
+	const VkExtensionProperties *ngx_extensions = nullptr;
+	if (NgxBridge::requested() && NgxBridge::extensions(context_driver->instance_get(), physical_device, ngx_count, ngx_extensions)) {
+		for (uint32_t i = 0; i < ngx_count; ++i) {
+			const char *name = ngx_extensions[i].extensionName;
+			if (!requested_device_extensions.has(name)) {
+				_register_requested_device_extension(name, false);
+			}
+		}
+	}
+#endif
+
 	uint32_t device_extension_count = 0;
 	VkResult err = vkEnumerateDeviceExtensionProperties(physical_device, nullptr, &device_extension_count, nullptr);
 	ERR_FAIL_COND_V_MSG(err != VK_SUCCESS, ERR_CANT_CREATE, vformat("Couldn't get Vulkan device extension count (VkResult error %d).", err));
@@ -683,6 +700,15 @@ Error RenderingDeviceDriverVulkan::_initialize_device_extensions() {
 			enabled_device_extension_names.insert(extension_name);
 		}
 	}
+
+#ifdef DLSS_ENABLED
+	for (uint32_t i = 0; i < ngx_count; ++i) {
+		if (!enabled_device_extension_names.has(ngx_extensions[i].extensionName)) {
+			NgxBridge::disable();
+			break;
+		}
+	}
+#endif
 
 	// Now check our requested extensions.
 	for (KeyValue<CharString, bool> &requested_extension : requested_device_extensions) {
@@ -1522,6 +1548,7 @@ Error RenderingDeviceDriverVulkan::_initialize_device(const LocalVector<VkDevice
 		}
 	}
 
+
 	VkDeviceCreateInfo create_info = {};
 	create_info.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
 	create_info.pNext = create_info_next;
@@ -1585,6 +1612,7 @@ Error RenderingDeviceDriverVulkan::_initialize_device(const LocalVector<VkDevice
 			device_functions.CmdTraceRaysKHR = PFN_vkCmdTraceRaysKHR(functions.GetDeviceProcAddr(vk_device, "vkCmdTraceRaysKHR"));
 		}
 	}
+
 
 	return OK;
 }
@@ -3323,6 +3351,7 @@ Error RenderingDeviceDriverVulkan::command_queue_execute_and_present(CommandQueu
 			signal_semaphores.push_back(semaphore);
 		}
 
+
 		VkSubmitInfo submit_info = {};
 		submit_info.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
 		submit_info.waitSemaphoreCount = wait_semaphores.size();
@@ -3394,6 +3423,9 @@ Error RenderingDeviceDriverVulkan::command_queue_execute_and_present(CommandQueu
 		}
 #else
 		err = device_functions.QueuePresentKHR(device_queue.queue, &present_info);
+#ifdef DLSS_ENABLED
+		DLSS::presented(err == VK_SUCCESS || err == VK_SUBOPTIMAL_KHR, false);
+#endif
 #endif
 
 		device_queue.submit_mutex.unlock();

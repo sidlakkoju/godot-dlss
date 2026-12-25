@@ -34,10 +34,12 @@
 #include "core/config/project_settings.h"
 #include "core/io/dir_access.h"
 #include "core/os/os.h"
+#include "drivers/vulkan/dlss/dlss.h"
 #include "servers/display/display_server.h"
 #include "servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.h"
 #include "servers/rendering/renderer_rd/forward_mobile/render_forward_mobile.h"
 #include "servers/rendering/rendering_server_types.h"
+
 
 void RendererCompositorRD::blit_render_targets_to_screen(DisplayServerEnums::WindowID p_screen, const RenderingServerTypes::BlitToScreen *p_render_targets, int p_amount) {
 	Error err = RD::get_singleton()->screen_prepare_for_drawing(p_screen);
@@ -45,6 +47,7 @@ void RendererCompositorRD::blit_render_targets_to_screen(DisplayServerEnums::Win
 		// Window is minimized and does not have valid swapchain, skip drawing without printing errors.
 		return;
 	}
+
 
 	BlitPipelines blit_pipelines = _get_blit_pipelines_for_format(RD::get_singleton()->screen_get_framebuffer_format(p_screen));
 
@@ -122,6 +125,7 @@ void RendererCompositorRD::blit_render_targets_to_screen(DisplayServerEnums::Win
 }
 
 void RendererCompositorRD::begin_frame(double frame_step) {
+	DLSS::begin_frame();
 	frame++;
 	delta = frame_step;
 	time += frame_step;

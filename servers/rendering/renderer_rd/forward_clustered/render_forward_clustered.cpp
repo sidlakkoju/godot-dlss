@@ -31,6 +31,7 @@
 #include "render_forward_clustered.h"
 
 #include "core/config/project_settings.h"
+#include "drivers/vulkan/dlss/dlss.h"
 #include "servers/rendering/renderer_rd/environment/fog.h"
 #include "servers/rendering/renderer_rd/framebuffer_cache_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/light_storage.h"
@@ -47,6 +48,7 @@
 #ifdef MODULE_TEXTURE_STREAMING_ENABLED
 #include "modules/texture_streaming/texture_streaming.h"
 #endif
+
 
 using namespace RendererSceneRenderImplementation;
 
@@ -2319,7 +2321,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 		RD::get_singleton()->draw_command_end_label();
 
 		if (using_motion_pass) {
-			if (scale_type == SCALE_MFX) {
+			if (motion_vectors_store && (scale_type == SCALE_MFX || (scale_type == SCALE_FSR2 && rb->get_view_count() == 1 && DLSS::is_requested()))) {
 				motion_vectors_store->process(rb,
 						p_render_data->scene_data->cam_projection, p_render_data->scene_data->cam_transform,
 						p_render_data->scene_data->prev_cam_projection, p_render_data->scene_data->prev_cam_transform);
@@ -2605,7 +2607,14 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 				const Transform3D &cur_transform = p_render_data->scene_data->cam_transform;
 				params.reprojection = (correction * prev_proj) * prev_transform.affine_inverse() * cur_transform * (correction * cur_proj).inverse();
 
-				fsr2_effect->upscale(params);
+				if (rb->get_view_count() == 1) {
+					const bool cut = cur_transform.origin.distance_squared_to(prev_transform.origin) > 16.0f ||
+							cur_transform.basis.get_column(2).dot(prev_transform.basis.get_column(2)) < 0.85f ||
+							Math::abs(cur_proj.get_fov() - prev_proj.get_fov()) > 3.0f;
+					DLSS::upscale(fsr2_effect, params, rb->get_target_size(), cut, RSG::rasterizer->get_frame_number());
+				} else {
+					fsr2_effect->upscale(params);
+				}
 			}
 
 			RD::get_singleton()->draw_command_end_label();
@@ -5393,6 +5402,11 @@ RenderForwardClustered::RenderForwardClustered() {
 	motion_vectors_store = memnew(RendererRD::MotionVectorsStore);
 	mfx_temporal_effect = memnew(RendererRD::MFXTemporalEffect);
 #endif
+	// FSR 2 understands the (-1, -1) placeholder for static objects. NGX
+	// needs their actual velocity from camera reprojection and depth.
+	if (DLSS::initialize() && !motion_vectors_store) {
+		motion_vectors_store = memnew(RendererRD::MotionVectorsStore);
+	}
 }
 
 RenderForwardClustered::~RenderForwardClustered() {
@@ -5416,12 +5430,11 @@ RenderForwardClustered::~RenderForwardClustered() {
 		memdelete(mfx_temporal_effect);
 		mfx_temporal_effect = nullptr;
 	}
-
+#endif
 	if (motion_vectors_store) {
 		memdelete(motion_vectors_store);
 		motion_vectors_store = nullptr;
 	}
-#endif
 
 	RD::get_singleton()->free_rid(shadow_sampler);
 	RSG::light_storage->directional_shadow_atlas_set_size(0);

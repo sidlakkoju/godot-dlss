@@ -2399,6 +2399,10 @@ Error Main::setup(const char *execpath, int argc, char *argv[], bool p_second_ph
 		GLOBAL_DEF_RST("rendering/rendering_device/fallback_to_opengl3", true);
 	}
 
+	// Read while the Vulkan instance and device are created, before the rendering server's own settings.
+	GLOBAL_DEF_RST("rendering/dlss/enabled", false);
+	GLOBAL_DEF_RST("rendering/dlss/project_id", "");
+
 	{
 		// GL Compatibility driver overrides per platform.
 		GLOBAL_DEF_RST("rendering/gl_compatibility/driver", "opengl3");
