@@ -1,76 +1,206 @@
-# Godot Engine
+# godot-dlss
 
-<p align="center">
-  <a href="https://godotengine.org">
-    <img src="misc/logo/logo_outlined.svg" width="400" alt="Godot Engine logo">
-  </a>
-</p>
+**Godot 4.8 with NVIDIA DLSS support.**
 
-## 2D and 3D cross-platform game engine
+This is a community fork of [Godot Engine](https://github.com/godotengine/godot).
+It is not affiliated with, sponsored by or endorsed by NVIDIA or the Godot
+Foundation. Please report problems with this fork
+[here](https://github.com/sidlakkoju/godot-dlss/issues), not to Godot. Godot's
+own README is in [README.godot.md](README.godot.md).
 
-**[Godot Engine](https://godotengine.org) is a feature-packed, cross-platform
-game engine to create 2D and 3D games from a unified interface.** It provides a
-comprehensive set of [common tools](https://godotengine.org/features), so that
-users can focus on making games without having to reinvent the wheel. Games can
-be exported with one click to a number of platforms, including the major desktop
-platforms (Linux, macOS, Windows), mobile platforms (Android, iOS), as well as
-Web-based platforms and [consoles](https://godotengine.org/consoles).
+The fork adds DLSS Super Resolution to the Vulkan Forward+ renderer on Windows
+and Linux. It takes the place of FSR 2 on supported graphics cards, and
+everything else keeps using FSR 2. DLSS is off unless you compile it in and
+your project turns it on. Without `dlss=yes` you get a normal Godot build.
 
-## Free, open source and community-driven
+There are no binary downloads. [Licensing](#licensing) explains why.
 
-Godot is completely free and open source under the very permissive [MIT license](https://godotengine.org/license).
-No strings attached, no royalties, nothing. The users' games are theirs, down
-to the last line of engine code. Godot's development is fully independent and
-community-driven, empowering users to help shape their engine to match their
-expectations. It is supported by the [Godot Foundation](https://godot.foundation/)
-not-for-profit.
+## Requirements
 
-Before being open sourced in [February 2014](https://github.com/godotengine/godot/commit/0b806ee0fc9097fa7bda7ac0109191c9c5e0a1ac),
-Godot had been developed by [Juan Linietsky](https://github.com/reduz) and
-[Ariel Manzur](https://github.com/punto-) for several years as an in-house
-engine, used to publish several work-for-hire titles.
+To run:
 
-![Screenshot of a 3D scene in the Godot Engine editor](https://raw.githubusercontent.com/godotengine/godot-design/master/screenshots/editor_tps_demo_1920x1080.jpg)
+- Windows or Linux on x86_64
+- An NVIDIA RTX graphics card with a recent driver
+- A project using the Forward+ renderer with the Vulkan driver
+- NVIDIA's runtime library next to the executable (the build puts it there)
 
-## Getting the engine
+To build, everything
+[Godot needs](https://docs.godotengine.org/en/4.8/engine_details/development/compiling/index.html),
+Git, and:
 
-### Binary downloads
+- **Windows:** MSVC. MinGW can't link NVIDIA's library.
+- **Linux:** Clang and LLD.
 
-Official binaries for the Godot editor and the export templates can be found
-[on the Godot website](https://godotengine.org/download).
+Tested on an RTX 5080 with driver 620.85.02 on Linux. Windows builds are
+compiled in CI, which has no GPU.
 
-### Compiling from source
+## Building
 
-[See the official docs](https://docs.godotengine.org/en/latest/engine_details/development/compiling)
-for compilation instructions for every supported platform.
+Get the source and NVIDIA's DLSS SDK 310.9.16. The script downloads the SDK from
+[NVIDIA/DLSS](https://github.com/NVIDIA/DLSS) at a pinned commit. Read
+[its license](https://github.com/NVIDIA/DLSS/blob/v310.9.16/LICENSE.txt) first,
+since using the SDK means accepting it.
 
-## Community and contributing
+```sh
+git clone --branch 4.8-dlss https://github.com/sidlakkoju/godot-dlss.git
+cd godot-dlss
+python misc/scripts/install_dlss_sdk.py
+```
 
-Godot is not only an engine but an ever-growing community of users and engine
-developers. The main community channels are listed [on the homepage](https://godotengine.org/community).
+On Linux, build the editor and the export templates with:
 
-The best way to get in touch with the core engine developers is to join the
-[Godot Contributors Chat](https://chat.godotengine.org).
+```sh
+scons platform=linuxbsd target=editor dlss=yes use_llvm=yes linker=lld
+scons platform=linuxbsd target=template_debug dlss=yes use_llvm=yes linker=lld
+scons platform=linuxbsd target=template_release dlss=yes use_llvm=yes linker=lld
+```
 
-To get started contributing to the project, see the [contributing guide](CONTRIBUTING.md).
-This document also includes guidelines for reporting bugs.
+On Windows, run these from a Visual Studio developer prompt:
 
-## Documentation and demos
+```sh
+scons platform=windows target=editor dlss=yes d3d12=no
+scons platform=windows target=template_debug dlss=yes d3d12=no
+scons platform=windows target=template_release dlss=yes d3d12=no
+```
 
-The official documentation is hosted on [Read the Docs](https://docs.godotengine.org).
-It is maintained by the Godot community in its own [GitHub repository](https://github.com/godotengine/godot-docs).
+You can leave out `d3d12=no` after installing Godot's Direct3D 12 dependencies.
+DLSS still only works with the Vulkan driver.
 
-The [class reference](https://docs.godotengine.org/en/latest/classes/)
-is also accessible from the Godot editor.
+| Option | Default | Effect |
+| --- | --- | --- |
+| `dlss` | `no` | Compile in DLSS Super Resolution |
+| `dlss_sdk_path` | `bin/build_deps/dlss` | Use an SDK in another folder |
+| `dlss_frame_generation` | `no` | Compile in the experimental Frame Generation (Linux only) |
 
-We also maintain official demos in their own [GitHub repository](https://github.com/godotengine/godot-demo-projects)
-as well as the [Asset Store](https://store.godotengine.org/).
+The build leaves these files in `bin/` next to the engine:
 
-There are also a number of other
-[learning resources](https://docs.godotengine.org/en/latest/community/tutorials.html)
-provided by the community, such as text and video tutorials, demos, etc.
-Consult the [community channels](https://godotengine.org/community)
-for more information.
+- `nvngx_dlss.dll` or `libnvidia-ngx-dlss.so`, the runtime DLSS needs
+- `NVIDIA-RTX-SDK-LICENSE.txt`, its license
 
-[![Code Triagers Badge](https://www.codetriage.com/godotengine/godot/badges/users.svg)](https://www.codetriage.com/godotengine/godot)
-[![Translate on Weblate](https://hosted.weblate.org/widgets/godot-engine/-/godot/svg-badge.svg)](https://hosted.weblate.org/engage/godot-engine/?utm_source=widget)
+## Using DLSS in a project
+
+1. In **Project Settings**, turn on **Advanced Settings**, then
+   **Rendering > DLSS > Enabled**.
+2. Under **Rendering > Scaling 3D**, set **Mode** to FSR 2.2 and **Scale** to
+   `0.6667`.
+3. Generate a UUID for **Rendering > DLSS > Project ID** before you release.
+4. In your export preset, set **Custom Template** to the template you built.
+5. After exporting, copy the runtime library and its license from `bin/` to the
+   folder with your game's executable. Godot's exporter doesn't do this for you.
+
+Running the project from the editor uses the runtime in `bin/`. The editor's own
+viewports never use DLSS.
+
+DLSS shares the viewport settings of FSR 2, so a graphics menu can switch
+between all three methods while the game is running:
+
+```gdscript
+const DLSS_SUPER_RESOLUTION = 1
+
+func has_dlss() -> bool:
+	return RenderingDevice.dlss_get_status().available & DLSS_SUPER_RESOLUTION
+
+func use_dlss() -> void:
+	RenderingDevice.dlss_set_mode(DLSS_SUPER_RESOLUTION)
+	_upscale()
+
+func use_fsr2() -> void:
+	RenderingDevice.dlss_set_mode(0)
+	_upscale()
+
+func use_taa() -> void:
+	var viewport := get_viewport()
+	viewport.scaling_3d_mode = Viewport.SCALING_3D_MODE_BILINEAR
+	viewport.scaling_3d_scale = 1.0
+	viewport.use_taa = true
+
+func _upscale() -> void:
+	var viewport := get_viewport()
+	viewport.use_taa = false
+	viewport.scaling_3d_mode = Viewport.SCALING_3D_MODE_FSR2
+	viewport.scaling_3d_scale = 0.6667
+```
+
+`dlss_get_status()` also reports what was `requested` and what is `active`. Check
+`active` to confirm DLSS is really running. The log also says so:
+
+```
+[DLSS] Super Resolution Quality dispatched 2560x1440 -> 3840x2160
+```
+
+If the same project has to run in a stock Godot build, check
+`ClassDB.class_has_method("RenderingDevice", "dlss_get_status")` and use
+`ClassDB.class_call_static()`, because a direct call won't compile there.
+
+### When DLSS isn't available
+
+The game keeps running with FSR 2 at the same render size:
+
+- **Not supported** (another vendor, an old card or driver, a missing runtime
+  library): `available` is `0` and the log gives the reason, if there is one.
+- **A viewport DLSS can't handle** (see [limits](#limits)): that viewport uses
+  FSR 2.
+- **DLSS fails while running:** the next frame uses FSR 2, and DLSS stays off
+  until the game restarts.
+
+Set the environment variable `GODOT_DLSS=0` to launch a game without loading any
+of NVIDIA's code, or `GODOT_DLSS=1` to load it in a project that has it off.
+
+## Frame Generation
+
+2× DLSS Frame Generation is **experimental. Don't ship it.** It is not in a
+normal `dlss=yes` build. It needs `dlss_frame_generation=yes`, then the
+**Experimental Frame Generation** project setting, and then your project has to
+ask for it with `dlss_set_mode(3)`, or `2` to use it with FSR 2.
+
+- It has only been tested on Linux with X11 or XWayland and an SDR display.
+- Khronos validation reports image layout and write-after-write hazards inside
+  NVIDIA's library. They also happen in a small Vulkan program without Godot.
+- It adds latency, and there is no Reflex integration to reduce it.
+- The interface is excluded from interpolation. Thin or newly uncovered details
+  can look soft.
+
+## Limits
+
+- Super Resolution has the Quality mode only, at two thirds of the output size
+  on each axis. Other scales use FSR 2.
+- One viewport at a time. Others in the same frame use FSR 2.
+- No stereo rendering (XR).
+- Vulkan only. The Direct3D 12 driver, the Mobile and Compatibility renderers,
+  macOS, ARM and 32-bit builds are unaffected by this fork.
+- No Ray Reconstruction, DLAA, Multi Frame Generation or Reflex.
+- A camera that moves more than 4 meters, turns more than about 32 degrees or
+  changes its field of view by more than 3 degrees in one frame counts as a cut
+  and restarts the image history.
+
+## How this tracks Godot
+
+`4.8-dlss` is the `4.8-stable` tag with a small stack of commits on top, so
+`git log 4.8-stable..4.8-dlss` shows every change. Nearly all of the new code is
+in [`drivers/vulkan/dlss`](drivers/vulkan/dlss), and the changes to Godot's own
+files are behind `#ifdef DLSS_ENABLED` where they affect behavior.
+
+Each stable Godot release gets its own branch, made by moving the commits onto
+its tag. Releases are named after the Godot version they are based on:
+`4.8-dlss.1`, `4.8-dlss.2` and so on. Changes that aren't about DLSS belong
+[upstream](https://github.com/godotengine/godot).
+
+## Licensing
+
+Godot and the changes in this fork are under the [MIT license](LICENSE.txt).
+
+**NVIDIA's SDK is not.** It has
+[its own license](https://github.com/NVIDIA/DLSS/blob/v310.9.16/LICENSE.txt), and
+this repository contains no files from it. Building with `dlss=yes` links
+NVIDIA's static library into the engine, so the binary includes NVIDIA code.
+That license allows distributing the SDK inside an application, not on its own.
+It doesn't clearly allow handing out an engine for others to redistribute, so
+this project publishes source only. Don't publish `dlss=yes` editors or
+templates.
+
+Before you release a game that uses DLSS, read the license yourself. Among other
+things, it asks you to credit the SDK and show NVIDIA's marks in the game, and
+to notify NVIDIA before a commercial release.
+
+NVIDIA, DLSS and GeForce RTX are trademarks of NVIDIA Corporation. Godot is a
+trademark of the Godot Foundation.

@@ -184,6 +184,7 @@ repos:
         exclude: |
           (?x)^(
             core/math/bvh_.*\.inc|
+            drivers/vulkan/dlss/.*|
             platform/(?!android|ios|linuxbsd|macos|visionos|web|windows)\w+/.*|
             platform/android/java/lib/src/main/java/org/godotengine/godot/gl/GLSurfaceView\.java|
             platform/android/java/lib/src/main/java/org/godotengine/godot/gl/EGLLogWrapper\.java|

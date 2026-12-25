@@ -1,18 +1,10 @@
 <!--
-Please target the `master` branch. We will take care of backporting relevant fixes to older versions.
-
-Before submitting, please read our checklist for contributors:
-https://contributing.godotengine.org/en/latest/development/engine/introduction.html#checklist-for-new-contributors
-
-Use of AI must be disclosed and should include a description of how it was used.
+Changes that aren't about DLSS belong in Godot: https://github.com/godotengine/godot
+Never commit files from NVIDIA's SDK or code copied from it.
 -->
 
-## What problem(s) does this PR solve?
+## What this changes
 
-- Closes #
+## How it was tested
 
-## Additional information
-
-<!--
-Provide additional information and explanation of your PR, including areas that you are uncertain of or require special attention from reviewers. For examples, please read our pull request guidelines: https://contributing.godotengine.org/en/latest/development/contribution_rules.html#explain-your-contributions
--->
+<!-- Graphics card, driver, operating system, and the `[DLSS]` lines from the log. -->

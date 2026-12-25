@@ -53,6 +53,12 @@ Copyright: 2011, Ole Kniemeyer, MAXON, www.maxon.net
  2007-2014, Juan Linietsky, Ariel Manzur
 License: Expat and Zlib
 
+Files: drivers/vulkan/dlss/*
+ misc/scripts/install_dlss_sdk.py
+Comment: DLSS integration (NVIDIA's SDK is not included)
+Copyright: 2026-present, godot-dlss contributors
+License: Expat
+
 Files: misc/dist/linux/org.godotengine.Godot.appdata.xml
 Comment: Linux AppStream Metadata File
 Copyright: 2017-2022, Rémi Verschelde

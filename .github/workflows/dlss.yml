@@ -1,0 +1,150 @@
+name: DLSS builds
+on:
+  push:
+    branches: ["*-dlss"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}|${{ github.ref_name }}
+  cancel-in-progress: true
+
+jobs:
+  # These binaries contain code from NVIDIA's SDK, which doesn't clearly allow
+  # publishing an engine for others to redistribute. Never upload them.
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux template
+            cache-name: dlss-linux-template
+            os: ubuntu-24.04
+            platform: linuxbsd
+            target: template_release
+            scons-flags: dlss=yes
+            bin: bin/godot.linuxbsd.template_release.x86_64.llvm
+
+          - name: Linux editor
+            cache-name: dlss-linux-editor
+            os: ubuntu-24.04
+            platform: linuxbsd
+            target: editor
+            scons-flags: dlss=yes
+            bin: bin/godot.linuxbsd.editor.x86_64.llvm
+
+          - name: Linux template with Frame Generation
+            cache-name: dlss-linux-template-fg
+            os: ubuntu-24.04
+            platform: linuxbsd
+            target: template_release
+            scons-flags: dlss=yes dlss_frame_generation=yes
+            bin: bin/godot.linuxbsd.template_release.x86_64.llvm
+
+          - name: Linux template without DLSS
+            cache-name: dlss-linux-template-stock
+            os: ubuntu-24.04
+            platform: linuxbsd
+            target: template_release
+            scons-flags: dlss=no
+            bin: bin/godot.linuxbsd.template_release.x86_64.llvm
+
+          - name: Windows template
+            cache-name: dlss-windows-template
+            os: windows-2025
+            platform: windows
+            target: template_release
+            scons-flags: dlss=yes
+            bin: bin/godot.windows.template_release.x86_64.console.exe
+
+          - name: Windows editor
+            cache-name: dlss-windows-editor
+            os: windows-2025
+            platform: windows
+            target: editor
+            scons-flags: dlss=yes
+            bin: bin/godot.windows.editor.x86_64.console.exe
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Restore Godot build cache
+        uses: ./.github/actions/godot-cache-restore
+        with:
+          cache-name: ${{ matrix.cache-name }}
+        continue-on-error: true
+
+      - name: Setup Python and SCons
+        uses: ./.github/actions/godot-deps
+
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y --no-install-recommends clang lld pkg-config libwayland-bin libwayland-dev libxkbcommon-dev libx11-dev libxcursor-dev libxinerama-dev libxrandr-dev libxi-dev libgl1-mesa-dev libasound2-dev libpulse-dev libudev-dev libfontconfig1-dev libdbus-1-dev libspeechd-dev
+
+      - name: Download the DLSS SDK
+        if: contains(matrix.scons-flags, 'dlss=yes')
+        run: python misc/scripts/install_dlss_sdk.py
+
+      - name: Compilation
+        uses: ./.github/actions/godot-build
+        with:
+          platform: ${{ matrix.platform }}
+          target: ${{ matrix.target }}
+          scons-flags: >-
+            ${{ matrix.scons-flags }}
+            ${{ runner.os == 'Windows' && 'd3d12=no angle=no' || 'use_llvm=yes linker=lld' }}
+            debug_symbols=no
+            accesskit=no
+
+      - name: Save Godot build cache
+        uses: ./.github/actions/godot-cache-save
+        with:
+          cache-name: ${{ matrix.cache-name }}
+        continue-on-error: true
+
+      # The runners have no GPU, so this only shows that the engine starts and
+      # that the runtime was put next to it.
+      - name: Check the build
+        shell: bash
+        run: |
+          "$BIN" --version
+          if [[ "$FLAGS" == *dlss=yes* ]]; then
+            test -s bin/NVIDIA-RTX-SDK-LICENSE.txt
+            test -s "$RUNTIME"
+          fi
+        env:
+          BIN: ${{ matrix.bin }}
+          FLAGS: ${{ matrix.scons-flags }}
+          RUNTIME: ${{ runner.os == 'Windows' && 'bin/nvngx_dlss.dll' || 'bin/libnvidia-ngx-dlss.so' }}
+
+      - name: Check the class reference
+        if: matrix.target == 'editor' && runner.os == 'Linux'
+        run: |
+          "$BIN" --headless --doctool .
+          git diff --exit-code doc/classes/RenderingDevice.xml doc/classes/ProjectSettings.xml
+        env:
+          BIN: ${{ matrix.bin }}
+
+  # Nothing from NVIDIA's SDK may ever be committed.
+  sources:
+    name: No NVIDIA files
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: |
+          if git ls-files | grep -iE 'nvsdk|nvngx|libnvidia|ngx.*\.(a|lib|dll|so)' || git grep -lE 'NVIDIA CORPORATION.*(proprietary|All rights reserved)' -- drivers/vulkan/dlss; then
+            echo "::error::Files from NVIDIA's SDK must be downloaded, not committed."
+            exit 1
+          fi
