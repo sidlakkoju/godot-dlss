@@ -30,9 +30,11 @@
 
 #include "rendering_shader_container_metal.h"
 
+#include "core/io/dir_access.h"
 #include "core/io/file_access.h"
 #include "core/io/marshalls.h"
 #include "core/os/os.h"
+#include "core/os/thread.h"
 #include "core/templates/fixed_vector.h"
 #include "drivers/metal/metal_utils.h"
 
@@ -112,24 +114,22 @@ void RenderingShaderContainerMetal::_initialize_toolchain_properties() {
 }
 
 Error RenderingShaderContainerMetal::compile_metal_source(const char *p_source, const StageData &p_stage_data, Vector<uint8_t> &r_binary_data) {
-	String name(shader_name.ptr());
-	if (name.contains_char(':')) {
-		name = name.replace_char(':', '_');
-	}
+	// Metal embeds the source basename in the library. Keep it stable across exports,
+	// and isolate concurrent compilations of the same source in temporary directories.
+	const String prefix = vformat("godot-metal-%d-%d", OS::get_singleton()->get_process_id(), Thread::get_caller_id());
+	ERR_FAIL_COND_V_MSG(!DirAccess::exists(OS::get_singleton()->get_temp_path()), ERR_CANT_CREATE, "Temporary directory is unavailable.");
 	Error r_error;
-	Ref<FileAccess> source_file = FileAccess::create_temp(FileAccess::ModeFlags::READ_WRITE,
-			name + "_" + itos(p_stage_data.hash.short_sha()),
-			"metal", false, &r_error);
-	ERR_FAIL_COND_V_MSG(r_error != OK, r_error, "Unable to create temporary source file.");
-	if (!source_file->store_buffer((const uint8_t *)p_source, strlen(p_source))) {
-		ERR_FAIL_V_MSG(ERR_CANT_CREATE, "Unable to write temporary source file");
+	Ref<DirAccess> temp_dir = DirAccess::create_temp(prefix, false, &r_error);
+	ERR_FAIL_COND_V_MSG(r_error != OK, r_error, "Unable to create temporary Metal compilation directory.");
+	const String base_path = temp_dir->get_current_dir().path_join(String::hex_encode_buffer(p_stage_data.hash.data, SHA256Digest::serialized_size()));
+	const String source_path = base_path + ".metal";
+	const String result_path = base_path + ".metallib";
+	{
+		Ref<FileAccess> source_file = FileAccess::open(source_path, FileAccess::WRITE, &r_error);
+		ERR_FAIL_COND_V_MSG(r_error != OK, r_error, "Unable to create temporary source file.");
+		ERR_FAIL_COND_V_MSG(!source_file->store_buffer((const uint8_t *)p_source, p_stage_data.source_size), ERR_CANT_CREATE, "Unable to write temporary source file.");
 	}
-	source_file->flush();
-	Ref<FileAccess> result_file = FileAccess::create_temp(FileAccess::ModeFlags::READ_WRITE,
-			name + "_" + itos(p_stage_data.hash.short_sha()),
-			"metallib", false, &r_error);
-
-	ERR_FAIL_COND_V_MSG(r_error != OK, r_error, "Unable to create temporary target file");
+	ERR_FAIL_COND_V_MSG(FileAccess::get_size(source_path) != p_stage_data.source_size, ERR_CANT_CREATE, "Incomplete Metal source file.");
 
 	String sdk;
 	switch (device_profile->platform) {
@@ -176,49 +176,41 @@ Error RenderingShaderContainerMetal::compile_metal_source(const char *p_source, 
 			args.push_back("-fpreserve-invariance");
 		}
 		args.push_back("-fmetal-math-mode=fast");
-		args.push_back(source_file->get_path_absolute());
+		args.push_back(source_path);
 		args.push_back("-o");
-		args.push_back(result_file->get_path_absolute());
+		args.push_back(result_path);
 		String r_pipe;
 		int exit_code;
 		Error err = OS::get_singleton()->execute("/usr/bin/xcrun", args, &r_pipe, &exit_code, true);
 		if (!r_pipe.is_empty()) {
 			print_line(r_pipe);
 		}
-		if (err != OK) {
-			ERR_PRINT(vformat("Metal compiler returned error code: %d", err));
-		}
-
-		if (exit_code != 0) {
-			ERR_PRINT(vformat("Metal compiler exited with error code: %d", exit_code));
-		}
-		int len = result_file->get_length();
-		ERR_FAIL_COND_V_MSG(len == 0, ERR_CANT_CREATE, "Metal compiler created empty library");
+		ERR_FAIL_COND_V_MSG(err != OK, err, vformat("Metal compiler returned error code: %d", err));
+		ERR_FAIL_COND_V_MSG(exit_code != 0, ERR_CANT_CREATE, vformat("Metal compiler exited with error code: %d", exit_code));
+		ERR_FAIL_COND_V_MSG(FileAccess::get_size(result_path) <= 0, ERR_CANT_CREATE, "Metal compiler created empty library.");
 	}
 
 	// Strip the source from the binary. AIR versions before 2.4 (MSL 2.4) don't support
 	// companion MetalLib, so metal-dsymutil copies verbatim and emits a warning:
 	//   "architecture air64_v23 does not support a companion MetalLib; copying verbatim"
 	if (device_profile->features.msl_version >= MSL_VERSION_24) {
-		List<String> args{ "-sdk", sdk, "metal-dsymutil", "--remove-source", result_file->get_path_absolute() };
+		List<String> args{ "-sdk", sdk, "metal-dsymutil", "--remove-source", result_path };
 		String r_pipe;
 		int exit_code;
 		Error err = OS::get_singleton()->execute("/usr/bin/xcrun", args, &r_pipe, &exit_code, true);
 		if (!r_pipe.is_empty()) {
 			print_line(r_pipe);
 		}
-		if (err != OK) {
-			ERR_PRINT(vformat("metal-dsymutil tool returned error code: %d", err));
-		}
-
-		if (exit_code != 0) {
-			ERR_PRINT(vformat("metal-dsymutil Compiler exited with error code: %d", exit_code));
-		}
-		int len = result_file->get_length();
-		ERR_FAIL_COND_V_MSG(len == 0, ERR_CANT_CREATE, "metal-dsymutil tool created empty library");
+		ERR_FAIL_COND_V_MSG(err != OK, err, vformat("metal-dsymutil tool returned error code: %d", err));
+		ERR_FAIL_COND_V_MSG(exit_code != 0, ERR_CANT_CREATE, vformat("metal-dsymutil exited with error code: %d", exit_code));
 	}
 
-	r_binary_data = result_file->get_buffer(result_file->get_length());
+	Ref<FileAccess> result_file = FileAccess::open(result_path, FileAccess::READ, &r_error);
+	ERR_FAIL_COND_V_MSG(r_error != OK, r_error, "Unable to open compiled Metal library.");
+	const int64_t length = result_file->get_length();
+	ERR_FAIL_COND_V_MSG(length <= 0, ERR_CANT_CREATE, "Compiled Metal library is empty.");
+	r_binary_data = result_file->get_buffer(length);
+	ERR_FAIL_COND_V_MSG(r_binary_data.size() != length, ERR_FILE_CANT_READ, "Unable to read compiled Metal library.");
 
 	return OK;
 }
