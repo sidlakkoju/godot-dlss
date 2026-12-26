@@ -3,6 +3,16 @@ from misc.utility.scons_hints import *
 
 Import("env")
 
+import shader_cache_key
+
+import methods
+
+env.CommandNoCache(
+    "shader_cache_key.gen.h",
+    env.Value(shader_cache_key.get_key(methods.get_git_info()["git_hash"], env["builtin_glslang"])),
+    env.Run(shader_cache_key.key_builder),
+)
+
 env.add_source_files(env.servers_sources, "*.cpp")
 
 SConscript("effects/SCsub")
