@@ -237,6 +237,7 @@ private:
 	static HashMap<int, String> thread_waiting_on;
 	static LocalVector<int> yielders;
 	static bool cleaning_tasks;
+	static bool cleaned_tasks;
 
 	// Runs of _run_load_task(), counted from when they're scheduled, and other calls using a ThreadLoadTask.
 	// The tasks can't be freed on exit until there are none.
