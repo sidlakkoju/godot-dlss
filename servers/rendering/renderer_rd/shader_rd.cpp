@@ -38,6 +38,7 @@
 #include "core/os/os.h"
 #include "core/string/string_builder.h"
 #include "core/version.h"
+#include "servers/rendering/renderer_rd/shader_cache_key.gen.h"
 #include "servers/rendering/shader_include_db.h"
 
 #define ENABLE_SHADER_CACHE 1
@@ -177,7 +178,7 @@ void ShaderRD::setup(const char *p_vertex_code, const char *p_fragment_code, con
 	tohash.append("[GodotVersionNumber]");
 	tohash.append(GODOT_VERSION_NUMBER);
 	tohash.append("[GodotVersionHash]");
-	tohash.append(GODOT_VERSION_HASH);
+	tohash.append(SHADER_CACHE_ENGINE_KEY);
 	tohash.append("[Vertex]");
 	tohash.append(p_vertex_code ? p_vertex_code : "");
 	tohash.append("[Fragment]");
@@ -214,7 +215,7 @@ void ShaderRD::setup_raytracing(const char *p_raygen_code, const char *p_any_hit
 	tohash.append("[GodotVersionNumber]");
 	tohash.append(GODOT_VERSION_NUMBER);
 	tohash.append("[GodotVersionHash]");
-	tohash.append(GODOT_VERSION_HASH);
+	tohash.append(SHADER_CACHE_ENGINE_KEY);
 	tohash.append("[Raygen]");
 	tohash.append(p_raygen_code ? p_raygen_code : "");
 	tohash.append("[AnyHit]");
@@ -612,6 +613,10 @@ static const uint32_t cache_file_version = 4;
 
 String ShaderRD::_get_cache_file_relative_path(Version *p_version, int p_group, const String &p_api_name) {
 	String sha1 = _version_get_sha1(p_version);
+	if (p_api_name != "vulkan") {
+		// The engine key covers the Vulkan compiler and container only.
+		sha1 = (sha1 + GODOT_VERSION_HASH).sha1_text();
+	}
 	return name.path_join(group_sha256[p_group]).path_join(sha1) + "." + p_api_name + ".cache";
 }
 

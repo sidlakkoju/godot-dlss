@@ -135,6 +135,15 @@ jobs:
         env:
           BIN: ${{ matrix.bin }}
 
+  shader-cache:
+    name: Shader cache key
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: python3 tests/python_build/validate_shader_cache_key.py
+
   # Nothing from NVIDIA's SDK may ever be committed.
   sources:
     name: No NVIDIA files
