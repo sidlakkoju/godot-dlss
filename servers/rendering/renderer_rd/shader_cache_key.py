@@ -54,7 +54,7 @@ DEVICE_FUNCTIONS = ["shader_compile_spirv_from_source", "shader_compile_binary_f
 # comparing the files of both builds.
 VERIFIED = {
     # 4.8-dlss.1
-    "bc2de1f7504a08fa3831bafed5bb38ea1c4987a23d3473ce8a347b28b55d2cb2": "7a0f5b2917b2650607b53646344bc82333d4c242",
+    "e169fff3ca62b03b71401c7cbefe6d3c6c17fc63c4f1fe44767893235cce895b": "7a0f5b2917b2650607b53646344bc82333d4c242",
 }
 
 

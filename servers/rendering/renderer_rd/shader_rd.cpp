@@ -267,8 +267,14 @@ void ShaderRD::_initialize_version(Version *p_version) {
 
 	p_version->variants.resize_initialized(variant_defines.size());
 	p_version->variant_data.resize(variant_defines.size());
-	p_version->group_compilation_tasks.resize_initialized(group_enabled.size());
-	p_version->group_loaded_from_cache.resize_initialized(group_enabled.size());
+	p_version->compilation_failed = false;
+	{
+		// New versions take a consistent snapshot even if a group is enabled during loading.
+		MutexLock lock(versions_mutex);
+		p_version->enabled_groups = group_enabled;
+	}
+	p_version->group_compilation_tasks.resize_initialized(p_version->enabled_groups.size());
+	p_version->group_loaded_from_cache.resize_initialized(p_version->enabled_groups.size());
 }
 
 void ShaderRD::_clear_version(Version *p_version) {
@@ -420,6 +426,8 @@ void ShaderRD::_compile_variant(uint32_t p_variant, CompileData p_data) {
 		return; // Variant is disabled, return.
 	}
 
+	// A failed compile must not leave cached data paired with a placeholder RID.
+	p_data.version->variant_data.write[variant].clear();
 	Vector<String> variant_stage_sources = _build_variant_stage_sources(variant, p_data);
 	Vector<RD::ShaderStageSPIRVData> variant_stages = compile_stages(variant_stage_sources, dynamic_buffers);
 	ERR_FAIL_COND(variant_stages.is_empty());
@@ -437,10 +445,8 @@ Vector<String> ShaderRD::version_build_variant_stage_sources(RID p_version, int 
 	Version *version = version_owner.get_or_null(p_version);
 	ERR_FAIL_NULL_V(version, Vector<String>());
 
-	if (version->dirty) {
-		_initialize_version(version);
-	}
-
+	// The baker only needs the source sections. Preserve pending runtime shader updates.
+	MutexLock lock(*version->mutex);
 	CompileData compile_data;
 	compile_data.version = version;
 	compile_data.group = variant_to_group[p_variant];
@@ -734,7 +740,7 @@ void ShaderRD::_allocate_placeholders(Version *p_version, int p_group) {
 // Try to compile all variants for a given group.
 // Will skip variants that are disabled.
 void ShaderRD::_compile_version_start(Version *p_version, int p_group) {
-	if (!group_enabled[p_group]) {
+	if (!p_version->enabled_groups[p_group]) {
 		return;
 	}
 
@@ -772,29 +778,20 @@ void ShaderRD::_compile_version_end(Version *p_version, int p_group) {
 		if (!variants_enabled[variant_id]) {
 			continue; // Disabled.
 		}
-		if (p_version->variants[variant_id].is_null()) {
+		if (p_version->variants[variant_id].is_null() || p_version->variant_data[variant_id].is_empty()) {
 			all_valid = false;
 			break;
 		}
 	}
 
-	if (!all_valid) {
-		// Clear versions if they exist.
-		for (int i = 0; i < variant_defines.size(); i++) {
-			if (!variants_enabled[i] || !group_enabled[variant_defines[i].group]) {
-				continue; // Disabled.
-			}
-			if (!p_version->variants[i].is_null()) {
-				RD::get_singleton()->free_rid(p_version->variants[i]);
-			}
-		}
-
-		p_version->variants.clear();
-		p_version->variant_data.clear();
+	if (!all_valid || p_version->compilation_failed) {
+		// Other groups can still be writing. _clear_version() joins them before releasing RIDs.
+		p_version->compilation_failed = true;
+		p_version->valid = false;
 		return;
 	}
 #if ENABLE_SHADER_CACHE
-	else if (shader_cache_user_dir_valid && !p_version->group_loaded_from_cache[p_group]) {
+	if (shader_cache_user_dir_valid && !p_version->group_loaded_from_cache[p_group]) {
 		_save_to_cache(p_version, p_group);
 	}
 #endif
@@ -804,7 +801,7 @@ void ShaderRD::_compile_version_end(Version *p_version, int p_group) {
 
 void ShaderRD::_compile_ensure_finished(Version *p_version) {
 	// Wait for compilation of existing groups if necessary.
-	for (int i = 0; i < group_enabled.size(); i++) {
+	for (int i = 0; i < p_version->group_compilation_tasks.size(); i++) {
 		_compile_version_end(p_version, i);
 	}
 }
@@ -823,8 +820,8 @@ void ShaderRD::_version_set(Version *p_version, const HashMap<String, String> &p
 	p_version->dirty = true;
 	if (p_version->initialize_needed) {
 		_initialize_version(p_version);
-		for (int i = 0; i < group_enabled.size(); i++) {
-			if (!group_enabled[i]) {
+		for (int i = 0; i < p_version->enabled_groups.size(); i++) {
+			if (!p_version->enabled_groups[i]) {
 				_allocate_placeholders(p_version, i);
 				continue;
 			}
@@ -894,8 +891,8 @@ bool ShaderRD::version_is_valid(RID p_version, bool p_allow_refresh) {
 			return false;
 		}
 		_initialize_version(version);
-		for (int i = 0; i < group_enabled.size(); i++) {
-			if (!group_enabled[i]) {
+		for (int i = 0; i < version->enabled_groups.size(); i++) {
+			if (!version->enabled_groups[i]) {
 				_allocate_placeholders(version, i);
 				continue;
 			}
@@ -953,29 +950,36 @@ int ShaderRD::get_variant_to_group(int p_variant) const {
 }
 
 void ShaderRD::enable_group(int p_group) {
-	ERR_FAIL_INDEX(p_group, group_enabled.size());
-
-	if (group_enabled[p_group]) {
-		// Group already enabled, do nothing.
-		return;
+	{
+		MutexLock lock(versions_mutex);
+		ERR_FAIL_INDEX(p_group, group_enabled.size());
+		if (group_enabled[p_group]) {
+			return;
+		}
+		group_enabled.write[p_group] = true;
 	}
 
-	group_enabled.write[p_group] = true;
-
-	// Compile all versions again to include the new group.
+	// Do not take the version mutex under versions_mutex. Initializers take them in reverse order.
 	for (const RID &version_rid : version_owner.get_owned_list()) {
 		Version *version = version_owner.get_or_null(version_rid);
-		version->mutex->lock();
-		_compile_version_start(version, p_group);
-		version->mutex->unlock();
+		ERR_CONTINUE(!version);
+		MutexLock lock(*version->mutex);
+		// Dirty versions refresh all groups at next use. Concurrently created versions can
+		// have already queued this group from their own snapshot.
+		if (!version->dirty && !version->compilation_failed && !version->enabled_groups[p_group]) {
+			version->enabled_groups.write[p_group] = true;
+			_compile_version_start(version, p_group);
+		}
 	}
 }
 
 bool ShaderRD::is_group_enabled(int p_group) const {
+	MutexLock lock(versions_mutex);
 	return group_enabled[p_group];
 }
 
 int64_t ShaderRD::get_group_count() const {
+	MutexLock lock(versions_mutex);
 	return group_enabled.size();
 }
 
