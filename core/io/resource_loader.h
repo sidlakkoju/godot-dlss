@@ -35,6 +35,7 @@
 #include "core/object/gdvirtual.gen.h"
 #include "core/object/worker_thread_pool.h"
 #include "core/os/thread.h"
+#include "core/templates/safe_refcount.h"
 
 namespace CoreBind {
 class ResourceLoader;
@@ -236,6 +237,18 @@ private:
 	static HashMap<int, String> thread_waiting_on;
 	static LocalVector<int> yielders;
 	static bool cleaning_tasks;
+
+	// Runs of _run_load_task(), counted from when they're scheduled, and other calls using a ThreadLoadTask.
+	// The tasks can't be freed on exit until there are none.
+	static SafeNumeric<uint32_t> load_task_uses;
+	struct LoadTaskUse {
+		LoadTaskUse(bool p_already_counted = false) {
+			if (!p_already_counted) {
+				load_task_uses.increment();
+			}
+		}
+		~LoadTaskUse() { load_task_uses.decrement(); }
+	};
 
 	static HashMap<String, LoadToken *> user_load_tokens;
 

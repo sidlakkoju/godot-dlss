@@ -335,6 +335,7 @@ Ref<Resource> ResourceLoader::_load(const String &p_path, const String &p_origin
 // This implementation must allow re-entrancy for a task that started awaiting in a deeper stack frame.
 // The load task token must be manually re-referenced before this is called, which includes threaded runs.
 void ResourceLoader::_run_load_task(void *p_userdata) {
+	LoadTaskUse use(true); // First, so that it's the last thing to go.
 	ThreadLoadTask &load_task = *(ThreadLoadTask *)p_userdata;
 	int thread_index = WorkerThreadPool::get_singleton()->get_thread_index();
 	String thread_waiting_on_backup;
@@ -571,8 +572,8 @@ void ResourceLoader::_run_load_task(void *p_userdata) {
 			Ref<Resource> old_res = ResourceCache::get_ref(load_task.local_path);
 			if (was_finished) {
 				// If another thread already finished the entire load wait for it to complete
-				// cache registration, then use their instance.
-				while (!old_res.is_valid()) {
+				// cache registration, then use their instance. When cleaning, their instance may be gone already.
+				while (!old_res.is_valid() && !cleaning_tasks) {
 					ResourceCache::lock.unlock();
 					OS::get_singleton()->delay_usec(1000);
 					ResourceCache::lock.lock();
@@ -832,6 +833,7 @@ Ref<ResourceLoader::LoadToken> ResourceLoader::_load_start(const String &p_path,
 		// which includes before the thread start, it may happen that no one is grabbing
 		// the token anymore so it's released.
 		load_task_ptr->load_token->reference();
+		load_task_uses.increment(); // Released by _run_load_task().
 
 		if (p_thread_mode == LOAD_THREAD_FROM_CURRENT) {
 			// The current thread may happen to be a thread from the pool.
@@ -1026,6 +1028,8 @@ void ResourceLoader::notify_dependency_error(const String &p_path, const String 
 }
 
 Ref<Resource> ResourceLoader::_load_complete_inner(LoadToken &p_load_token, Error *r_error, MutexLock<SafeBinaryMutex<BINARY_MUTEX_TAG>> &p_thread_load_lock) {
+	LoadTaskUse use;
+
 	if (r_error) {
 		*r_error = OK;
 	}
@@ -1064,6 +1068,7 @@ Ref<Resource> ResourceLoader::_load_complete_inner(LoadToken &p_load_token, Erro
 				// The wtp won't let us wait on tasks that are older than us. But ResourceLoader has its own
 				// deadlock detection and prevention in _run_load_task(), rely on that instead.
 				load_task.load_token->reference();
+				load_task_uses.increment(); // Released by _run_load_task().
 				_run_load_task(&load_task);
 
 				p_thread_load_lock.temp_relock();
@@ -1589,22 +1594,18 @@ void ResourceLoader::clear_thread_load_tasks(void (*p_answer_tasks_func)()) {
 	cleaning_tasks = true;
 
 	while (true) {
-		bool none_running = true;
 		for (int tid : yielders) {
 			WorkerThreadPool::get_singleton()->notify_yield_over(tid);
 		}
-		if (thread_load_tasks.size()) {
-			for (KeyValue<String, ResourceLoader::ThreadLoadTask> &E : thread_load_tasks) {
-				if (E.value.status == THREAD_LOAD_IN_PROGRESS) {
-					if (E.value.cond_var && E.value.need_wait) {
-						E.value.cond_var->notify_all();
-					}
-					E.value.need_wait = false;
-					none_running = false;
-				}
+		for (KeyValue<String, ResourceLoader::ThreadLoadTask> &E : thread_load_tasks) {
+			if (E.value.cond_var && E.value.need_wait) {
+				E.value.cond_var->notify_all();
 			}
+			E.value.need_wait = false;
 		}
-		if (none_running) {
+		// The status isn't enough to tell. Threads that stop waiting mark a load as failed while another
+		// one is still running it, and a thread still uses the load for a moment after it's finished.
+		if (load_task_uses.get() == 0) {
 			break;
 		}
 
@@ -1799,6 +1800,7 @@ HashMap<int, String> ResourceLoader::thread_waiting_on;
 LocalVector<int> ResourceLoader::yielders;
 
 bool ResourceLoader::cleaning_tasks = false;
+SafeNumeric<uint32_t> ResourceLoader::load_task_uses;
 
 HashMap<String, ResourceLoader::LoadToken *> ResourceLoader::user_load_tokens;
 
