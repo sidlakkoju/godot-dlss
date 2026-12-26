@@ -179,9 +179,12 @@ void SceneShaderForwardClustered::ShaderData::set_code(const String &p_code) {
 
 	if (err != OK) {
 		if (version.is_valid()) {
-			SceneShaderForwardClustered::singleton->shader.version_free(version);
+			// In this order, so that no pipeline job still uses the shaders when they're freed.
+			RID old_version = version;
 			version = RID();
 			_clear_shader_rid_cache();
+			pipeline_hash_map.clear_pipelines();
+			SceneShaderForwardClustered::singleton->shader.version_free(old_version);
 		}
 		ERR_FAIL_MSG("Shader compilation failed.");
 	}

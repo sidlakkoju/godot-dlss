@@ -35,6 +35,7 @@
 #include "servers/rendering/renderer_rd/forward_mobile/render_forward_mobile.h"
 #include "servers/rendering/renderer_rd/renderer_compositor_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
+#include "servers/rendering/rendering_server.h"
 
 using namespace RendererSceneRenderImplementation;
 
@@ -46,7 +47,6 @@ void SceneShaderForwardMobile::ShaderData::set_code(const String &p_code) {
 	code = p_code;
 	ubo_size = 0;
 	uniforms.clear();
-	_clear_vertex_input_mask_cache();
 
 	if (code.is_empty()) {
 		return; //just invalid, but no error
@@ -177,8 +177,12 @@ void SceneShaderForwardMobile::ShaderData::set_code(const String &p_code) {
 
 	if (err != OK) {
 		if (version.is_valid()) {
-			SceneShaderForwardMobile::singleton->shader.version_free(version);
+			// In this order, so that no pipeline job still uses the shaders when they're freed.
+			RID old_version = version;
 			version = RID();
+			_clear_shader_rid_cache();
+			pipeline_hash_map.clear_pipelines();
+			SceneShaderForwardMobile::singleton->shader.version_free(old_version);
 		}
 		ERR_FAIL_MSG("Shader compilation failed.");
 	}
@@ -240,6 +244,8 @@ void SceneShaderForwardMobile::ShaderData::set_code(const String &p_code) {
 #endif
 
 	SceneShaderForwardMobile::singleton->shader.version_set_code(version, gen_code.code, gen_code.uniforms, gen_code.stage_globals[ShaderCompiler::STAGE_VERTEX], gen_code.stage_globals[ShaderCompiler::STAGE_FRAGMENT], gen_code.defines);
+	// Loading threads could still resolve the old shader until here. Pipelines are cleared further down.
+	_clear_shader_rid_cache();
 
 	ubo_size = gen_code.uniform_total_size;
 	ubo_offsets = gen_code.uniform_offsets;
@@ -284,6 +290,12 @@ Pair<ShaderRD *, RID> SceneShaderForwardMobile::ShaderData::get_native_shader_an
 }
 
 void SceneShaderForwardMobile::ShaderData::_create_pipeline(PipelineKey p_pipeline_key) {
+	if (p_pipeline_key.shader_generation != shader_generation.load(std::memory_order_acquire)) {
+		// The shader was edited after this was requested, and its RID may be gone. Nothing looks for this hash anymore.
+		pipeline_hash_map.add_compiled_pipeline(p_pipeline_key.hash(), RID());
+		return;
+	}
+
 #if PRINT_PIPELINE_COMPILATION_KEYS
 	print_line(
 			"HASH:", p_pipeline_key.hash(),
@@ -448,7 +460,8 @@ void SceneShaderForwardMobile::ShaderData::_create_pipeline(PipelineKey p_pipeli
 	sc.type = RD::PIPELINE_SPECIALIZATION_CONSTANT_TYPE_BOOL;
 	specialization_constants.push_back(sc);
 
-	RID shader_rid = get_shader_variant(p_pipeline_key.version, p_pipeline_key.ubershader);
+	// Pipeline workers must not take a version mutex held by a thread waiting on shader jobs.
+	RID shader_rid = p_pipeline_key.shader_rid;
 	ERR_FAIL_COND(shader_rid.is_null());
 
 	RID pipeline = RD::get_singleton()->render_pipeline_create(shader_rid, p_pipeline_key.framebuffer_format_id, p_pipeline_key.vertex_format_id, primitive_rd, raster_state, multisample_state, depth_stencil_state, blend_state, 0, p_pipeline_key.render_pass, specialization_constants);
@@ -473,10 +486,13 @@ RD::PolygonCullMode SceneShaderForwardMobile::ShaderData::get_cull_mode_from_cul
 	return cull_mode_rd_table[p_cull_variant][cull_mode];
 }
 
-void SceneShaderForwardMobile::ShaderData::_clear_vertex_input_mask_cache() {
+void SceneShaderForwardMobile::ShaderData::_clear_shader_rid_cache() {
+	MutexLock lock(shader_rids_mutex);
 	for (uint32_t i = 0; i < VERTEX_INPUT_MASKS_SIZE; i++) {
-		vertex_input_masks[i].store(0);
+		shader_rids[i].store(0, std::memory_order_relaxed);
 	}
+	// Last, so a thread that sees the new generation can't see an old RID.
+	shader_generation.fetch_add(1, std::memory_order_release);
 }
 
 RID SceneShaderForwardMobile::ShaderData::get_shader_variant(ShaderVersion p_shader_version, bool p_ubershader) const {
@@ -488,19 +504,35 @@ RID SceneShaderForwardMobile::ShaderData::get_shader_variant(ShaderVersion p_sha
 	}
 }
 
-uint64_t SceneShaderForwardMobile::ShaderData::get_vertex_input_mask(ShaderVersion p_shader_version, bool p_ubershader) {
-	// Vertex input masks require knowledge of the shader. Since querying the shader can be expensive due to high contention and the necessary mutex, we cache the result instead.
-	// It is intentional for the range of the input masks to be different than the versions available in the shaders as it'll only ever use the regular variants or the FP16 ones.
-	uint32_t input_mask_index = p_shader_version + (p_ubershader ? SHADER_VERSION_MAX : 0);
-	uint64_t input_mask = vertex_input_masks[input_mask_index].load(std::memory_order_relaxed);
-	if (input_mask == 0) {
-		RID shader_rid = get_shader_variant(p_shader_version, p_ubershader);
-		ERR_FAIL_COND_V(shader_rid.is_null(), 0);
-
-		input_mask = RD::get_singleton()->shader_get_vertex_input_attribute_mask(shader_rid);
-		vertex_input_masks[input_mask_index].store(input_mask, std::memory_order_relaxed);
+uint64_t SceneShaderForwardMobile::ShaderData::get_vertex_input_mask(PipelineKey &r_key) {
+	// Resolving the shader can be expensive due to high contention and the necessary mutex, so cache it along with its mask.
+	// It is intentional for the range of the cache to be different than the versions available in the shaders as it'll only ever use the regular variants or the FP16 ones.
+	const uint32_t index = r_key.version + (r_key.ubershader ? SHADER_VERSION_MAX : 0);
+	// Before the RID, so an old RID never gets a new generation.
+	r_key.shader_generation = shader_generation.load(std::memory_order_acquire);
+	r_key.shader_rid = RID::from_uint64(shader_rids[index].load(std::memory_order_acquire));
+	if (r_key.shader_rid.is_valid()) {
+		return vertex_input_masks[index].load(std::memory_order_relaxed);
 	}
 
+	if (!RenderingServer::get_singleton()->is_on_render_thread() && !is_valid(false)) {
+		// Edited since the loading thread checked it. Only the render thread can free the old shaders.
+		return 0;
+	}
+
+	r_key.shader_rid = get_shader_variant(r_key.version, r_key.ubershader);
+	ERR_FAIL_COND_V(r_key.shader_rid.is_null(), 0);
+
+	const uint64_t input_mask = RD::get_singleton()->shader_get_vertex_input_attribute_mask(r_key.shader_rid);
+	if (input_mask != 0) {
+		MutexLock lock(shader_rids_mutex);
+		// If the shader was edited meanwhile, this RID is about to be freed.
+		if (shader_generation.load(std::memory_order_relaxed) == r_key.shader_generation) {
+			// Publish the mask before the RID so concurrent readers can use the pair.
+			vertex_input_masks[index].store(input_mask, std::memory_order_relaxed);
+			shader_rids[index].store(r_key.shader_rid.get_id(), std::memory_order_release);
+		}
+	}
 	return input_mask;
 }
 
