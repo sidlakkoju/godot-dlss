@@ -536,6 +536,7 @@ Files extracted from upstream source:
 Patches:
 
 - `0001-backport-upstream-commit-63f2f57.patch` ([GH-121974](https://github.com/godotengine/godot/pull/121974))
+- `0002-wasm-vec3-to-int.patch` (use WebAssembly SIMD for `Vec3::ToInt` in SIMD-enabled Emscripten builds with strict floating-point semantics)
 
 
 ## libbacktrace

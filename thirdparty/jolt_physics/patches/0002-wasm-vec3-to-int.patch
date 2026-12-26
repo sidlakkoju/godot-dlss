@@ -1,0 +1,17 @@
+diff --git a/thirdparty/jolt_physics/Jolt/Math/Vec3.inl b/thirdparty/jolt_physics/Jolt/Math/Vec3.inl
+--- a/thirdparty/jolt_physics/Jolt/Math/Vec3.inl
++++ b/thirdparty/jolt_physics/Jolt/Math/Vec3.inl
+@@ -1077,5 +1077,11 @@
+ UVec4 Vec3::ToInt() const
+ {
+-#if defined(JPH_USE_SSE)
+-	return _mm_cvttps_epi32(mValue);
++#if defined(JPH_PLATFORM_WASM) && defined(JPH_USE_SSE) && defined(__wasm_simd128__) && !defined(__FAST_MATH__) && !(defined(__FINITE_MATH_ONLY__) && __FINITE_MATH_ONLY__)
++	// Emscripten's SSE headers provide <wasm_simd128.h>. Match _mm_cvttps_epi32:
++	// INT_MIN for NaN and overflow, also the valid result at -2^31.
++	const v128_t value = (v128_t)mValue;
++	const v128_t in_range = wasm_f32x4_lt(wasm_f32x4_abs(value), wasm_f32x4_splat(0x1p31f));
++	return (__m128i)wasm_v128_bitselect(wasm_i32x4_trunc_sat_f32x4(value), wasm_i32x4_splat(INT32_MIN), in_range);
++#elif defined(JPH_USE_SSE)
++	return _mm_cvttps_epi32(mValue);
+ #elif defined(JPH_USE_NEON)
