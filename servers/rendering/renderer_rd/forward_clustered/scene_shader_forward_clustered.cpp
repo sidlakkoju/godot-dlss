@@ -499,7 +499,8 @@ void SceneShaderForwardClustered::ShaderData::_create_pipeline(PipelineKey p_pip
 	sc.type = RD::PIPELINE_SPECIALIZATION_CONSTANT_TYPE_BOOL;
 	specialization_constants.push_back(sc);
 
-	RID shader_rid = get_shader_variant(p_pipeline_key.version, p_pipeline_key.color_pass_flags, p_pipeline_key.ubershader);
+	// Pipeline workers must not take a version mutex held by a thread waiting on shader jobs.
+	RID shader_rid = p_pipeline_key.shader_rid;
 	ERR_FAIL_COND(shader_rid.is_null());
 
 	RID pipeline = RD::get_singleton()->render_pipeline_create(shader_rid, p_pipeline_key.framebuffer_format_id, p_pipeline_key.vertex_format_id, primitive_rd, raster_state, multisample_state, depth_stencil_state, blend_state, 0, 0, specialization_constants);
@@ -529,6 +530,7 @@ RID SceneShaderForwardClustered::ShaderData::_get_shader_variant(uint16_t p_shad
 
 void SceneShaderForwardClustered::ShaderData::_clear_vertex_input_mask_cache() {
 	for (uint32_t i = 0; i < VERTEX_INPUT_MASKS_SIZE; i++) {
+		shader_rids[i].store(0);
 		vertex_input_masks[i].store(0);
 	}
 }
@@ -537,18 +539,24 @@ RID SceneShaderForwardClustered::ShaderData::get_shader_variant(PipelineVersion 
 	return _get_shader_variant(_get_shader_version(p_pipeline_version, p_color_pass_flags, p_ubershader));
 }
 
-uint64_t SceneShaderForwardClustered::ShaderData::get_vertex_input_mask(PipelineVersion p_pipeline_version, uint32_t p_color_pass_flags, bool p_ubershader) {
-	// Vertex input masks require knowledge of the shader. Since querying the shader can be expensive due to high contention and the necessary mutex, we cache the result instead.
-	uint16_t shader_version = _get_shader_version(p_pipeline_version, p_color_pass_flags, p_ubershader);
-	uint64_t input_mask = vertex_input_masks[shader_version].load(std::memory_order_relaxed);
-	if (input_mask == 0) {
-		RID shader_rid = _get_shader_variant(shader_version);
-		ERR_FAIL_COND_V(shader_rid.is_null(), 0);
-
-		input_mask = RD::get_singleton()->shader_get_vertex_input_attribute_mask(shader_rid);
-		vertex_input_masks[shader_version].store(input_mask, std::memory_order_relaxed);
+uint64_t SceneShaderForwardClustered::ShaderData::get_vertex_input_mask(PipelineKey &r_key) {
+	const uint16_t shader_version = _get_shader_version(r_key.version, r_key.color_pass_flags, r_key.ubershader);
+	r_key.shader_rid = RID::from_uint64(shader_rids[shader_version].load(std::memory_order_acquire));
+	if (r_key.shader_rid.is_valid()) {
+		return vertex_input_masks[shader_version].load(std::memory_order_relaxed);
 	}
 
+	r_key.shader_rid = _get_shader_variant(shader_version);
+	if (r_key.shader_rid.is_null()) {
+		ERR_PRINT_ONCE("Failed to resolve a Forward+ pipeline shader.");
+		return 0;
+	}
+	const uint64_t input_mask = RD::get_singleton()->shader_get_vertex_input_attribute_mask(r_key.shader_rid);
+	if (input_mask != 0) {
+		// Publish the mask before the RID so concurrent readers can use the pair.
+		vertex_input_masks[shader_version].store(input_mask, std::memory_order_relaxed);
+		shader_rids[shader_version].store(r_key.shader_rid.get_id(), std::memory_order_release);
+	}
 	return input_mask;
 }
 
@@ -594,6 +602,9 @@ void SceneShaderForwardClustered::MaterialData::set_next_pass(RID p_pass) {
 bool SceneShaderForwardClustered::MaterialData::update_parameters(const HashMap<StringName, Variant> &p_parameters, bool p_uniform_dirty, bool p_textures_dirty) {
 	if (shader_data->version.is_valid()) {
 		RID shader_rid = SceneShaderForwardClustered::singleton->shader.version_get_shader(shader_data->version, 0);
+		if (shader_rid.is_null()) {
+			return false;
+		}
 
 		MutexLock lock(SceneShaderForwardClustered::singleton_mutex);
 		return update_parameters_uniform_set(p_parameters, p_uniform_dirty, p_textures_dirty, shader_data->uniforms, shader_data->ubo_offsets.ptr(), shader_data->texture_uniforms, shader_data->default_texture_params, shader_data->ubo_size, uniform_set, shader_rid, RenderForwardClustered::MATERIAL_UNIFORM_SET, true, true);
