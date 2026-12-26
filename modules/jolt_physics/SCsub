@@ -165,6 +165,9 @@ env.modules_sources += thirdparty_obj
 
 # Godot source files
 
+if env["jolt_index_concave_grids"] and not env.editor_build and env["precision"] == "single":
+    env_jolt.Append(CPPDEFINES=["JOLT_INDEX_CONCAVE_GRIDS"])
+
 module_obj = []
 
 env_jolt.add_source_files(module_obj, "*.cpp")

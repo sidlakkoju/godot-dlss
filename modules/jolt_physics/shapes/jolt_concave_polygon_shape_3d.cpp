@@ -35,26 +35,97 @@
 
 #include <Jolt/Physics/Collision/Shape/MeshShape.h>
 
-JPH::ShapeRefC JoltConcavePolygonShape3D::_build() const {
-	const int vertex_count = (int)faces.size();
-	const int face_count = vertex_count / 3;
-	const int excess_vertex_count = vertex_count % 3;
-
-	if (unlikely(vertex_count == 0)) {
-		return nullptr;
+// Large terrain meshes often reuse exactly the same vertex at each point of a grid.
+// Use the grid only to find candidates. Never quantize the coordinates sent to Jolt.
+static bool try_index_grid(const Vector3 *p_faces, int p_face_count, const AABB &p_bounds, JPH::VertexList &r_vertices, JPH::IndexedTriangleList &r_triangles) {
+#if !defined(JOLT_INDEX_CONCAVE_GRIDS) || defined(REAL_T_IS_DOUBLE) || defined(__FAST_MATH__) || defined(_M_FP_FAST) || (defined(__FINITE_MATH_ONLY__) && __FINITE_MATH_ONLY__)
+	return false;
+#else
+	if (p_face_count < 1024 || !p_bounds.is_finite() || p_bounds.size.x <= 0 || p_bounds.size.z <= 0) {
+		return false;
 	}
 
-	ERR_FAIL_COND_V_MSG(vertex_count < 3, nullptr, vformat("Failed to build Jolt Physics concave polygon shape with %s. It must have a vertex count of at least 3. This shape belongs to %s.", to_string(), _owners_to_string()));
-	ERR_FAIL_COND_V_MSG(excess_vertex_count != 0, nullptr, vformat("Failed to build Jolt Physics concave polygon shape with %s. It must have a vertex count that is divisible by 3. This shape belongs to %s.", to_string(), _owners_to_string()));
+	// Try a power-of-two spacing. Budget at most one lookup per input vertex and 16 MiB.
+	const int max_cells = MIN(p_face_count * 3, 1 << 22);
+	double scale = 1024.0;
+	while ((p_bounds.size.x * scale + 2) * (p_bounds.size.z * scale + 2) > max_cells) {
+		scale *= 0.5;
+	}
+	const int width = int(p_bounds.size.x * scale + 1.5);
+	const int depth = int(p_bounds.size.z * scale + 1.5);
+
+	// Reject points near cell boundaries. Different cells are separated by at least
+	// about 0.75 / 1024 on one axis, well beyond Indexify's 1e-4 weld distance.
+	auto cell_for = [&](const Vector3 &p_point) -> int {
+		const double x = (double(p_point.x) - p_bounds.position.x) * scale;
+		const double z = (double(p_point.z) - p_bounds.position.z) * scale;
+		if (!(x >= 0 && x < width - 0.5 && z >= 0 && z < depth - 0.5) || !Math::is_finite(p_point.y)) {
+			return -1;
+		}
+		const int ix = int(x + 0.5);
+		const int iz = int(z + 0.5);
+		if (Math::abs(x - ix) > 0.125 || Math::abs(z - iz) > 0.125) {
+			return -1;
+		}
+		return iz * width + ix;
+	};
+
+	// Check both ends before allocating. A mesh can have non-grid details appended.
+	for (int i = 0; i < 3; ++i) {
+		if (cell_for(p_faces[i]) < 0 || cell_for(p_faces[p_face_count * 3 - 1 - i]) < 0) {
+			return false;
+		}
+	}
+
+	JPH::Array<uint32_t> cells(width * depth, UINT32_MAX);
+	r_vertices.reserve(cells.size());
+	r_triangles.reserve(p_face_count);
+	for (int i = 0; i < p_face_count; ++i) {
+		uint32_t indices[3];
+		for (int j = 0; j < 3; ++j) {
+			// Match the winding reversal and first-use order of the ordinary path.
+			const Vector3 &point = p_faces[3 * i + 2 - j];
+			const int cell = cell_for(point);
+			if (cell < 0) {
+				return false;
+			}
+
+			const JPH::Float3 vertex(point.x, point.y, point.z);
+			uint32_t &index = cells[cell];
+			if (index == UINT32_MAX) {
+				index = (uint32_t)r_vertices.size();
+				r_vertices.push_back(vertex);
+			} else if (memcmp(&vertex, &r_vertices[index], sizeof(vertex)) != 0) {
+				return false;
+			}
+			indices[j] = index;
+		}
+		const JPH::IndexedTriangle triangle(indices[0], indices[1], indices[2], 0, i);
+		if (triangle.IsDegenerate(r_vertices)) {
+			return false;
+		}
+		r_triangles.push_back(triangle);
+	}
+	return true;
+#endif
+}
+
+static JPH::MeshShapeSettings make_mesh_settings(const Vector3 *p_faces, int p_face_count, const AABB &p_bounds) {
+	{
+		JPH::VertexList vertices;
+		JPH::IndexedTriangleList triangles;
+		if (try_index_grid(p_faces, p_face_count, p_bounds, vertices, triangles)) {
+			return JPH::MeshShapeSettings(std::move(vertices), std::move(triangles));
+		}
+	}
 
 	JPH::TriangleList jolt_faces;
-	jolt_faces.reserve((size_t)face_count);
+	jolt_faces.reserve((size_t)p_face_count);
 
-	const Vector3 *faces_begin = &faces[0];
-	const Vector3 *faces_end = faces_begin + vertex_count;
+	const Vector3 *faces_end = p_faces + p_face_count * 3;
 	JPH::uint32 triangle_index = 0;
 
-	for (const Vector3 *vertex = faces_begin; vertex != faces_end; vertex += 3) {
+	for (const Vector3 *vertex = p_faces; vertex != faces_end; vertex += 3) {
 		const Vector3 *v0 = vertex + 0;
 		const Vector3 *v1 = vertex + 1;
 		const Vector3 *v2 = vertex + 2;
@@ -68,7 +139,22 @@ JPH::ShapeRefC JoltConcavePolygonShape3D::_build() const {
 				triangle_index++);
 	}
 
-	JPH::MeshShapeSettings shape_settings(jolt_faces);
+	return JPH::MeshShapeSettings(jolt_faces);
+}
+
+JPH::ShapeRefC JoltConcavePolygonShape3D::_build() const {
+	const int vertex_count = (int)faces.size();
+	const int face_count = vertex_count / 3;
+	const int excess_vertex_count = vertex_count % 3;
+
+	if (unlikely(vertex_count == 0)) {
+		return nullptr;
+	}
+
+	ERR_FAIL_COND_V_MSG(vertex_count < 3, nullptr, vformat("Failed to build Jolt Physics concave polygon shape with %s. It must have a vertex count of at least 3. This shape belongs to %s.", to_string(), _owners_to_string()));
+	ERR_FAIL_COND_V_MSG(excess_vertex_count != 0, nullptr, vformat("Failed to build Jolt Physics concave polygon shape with %s. It must have a vertex count that is divisible by 3. This shape belongs to %s.", to_string(), _owners_to_string()));
+
+	JPH::MeshShapeSettings shape_settings = make_mesh_settings(faces.ptr(), face_count, aabb);
 	shape_settings.mActiveEdgeCosThresholdAngle = JoltProjectSettings::active_edge_threshold_cos;
 	shape_settings.mPerTriangleUserData = JoltProjectSettings::enable_ray_cast_face_index;
 
