@@ -173,4 +173,61 @@ TEST_CASE("[WorkerThreadPool] Run a yielding daemon as the only hope for other t
 	CHECK_MESSAGE(all_needed_yield, "All legit tasks should have needed the daemon yielding to run.");
 }
 
+static WorkerThreadPool *exiting_pool = nullptr;
+static SafeFlag request_pending;
+static Semaphore request_answered;
+
+static void static_answer_request() {
+	if (request_pending.is_set()) {
+		request_pending.clear();
+		request_answered.post();
+	}
+}
+static void static_requesting_task(void *p_arg) {
+	// Give the other threads time to report being idle.
+	OS::get_singleton()->delay_usec(20000);
+	request_pending.set();
+	request_answered.wait();
+	counter[0].increment();
+}
+static void static_task_adding_another(void *p_arg) {
+	OS::get_singleton()->delay_usec(20000);
+	exiting_pool->add_native_task(static_requesting_task, nullptr, true);
+}
+static void static_slow_task(void *p_arg) {
+	OS::get_singleton()->delay_usec(20000);
+}
+static void static_task_awaiting_another(void *p_arg) {
+	WorkerThreadPool::TaskID task_id = exiting_pool->add_native_task(static_slow_task, nullptr, true);
+	exiting_pool->wait_for_task_completion(task_id);
+	static_requesting_task(nullptr);
+}
+
+TEST_CASE("[WorkerThreadPool] Tasks can ask the exiting thread for something while languages exit") {
+	void (*task)(void *) = nullptr;
+	SUBCASE("Task already running") {
+		task = static_requesting_task;
+	}
+	SUBCASE("Task added by a running one") {
+		task = static_task_adding_another;
+	}
+	SUBCASE("Task resumed after waiting for another") {
+		task = static_task_awaiting_another;
+	}
+
+	for (int i = 0; i < 10; i++) {
+		counter.clear();
+		counter.resize(1);
+
+		exiting_pool = memnew(WorkerThreadPool(false));
+		exiting_pool->init(4);
+		exiting_pool->add_native_task(task, nullptr, true);
+		exiting_pool->exit_languages_threads(static_answer_request);
+		CHECK_MESSAGE(counter[0].get() == 1, "The task should have been answered and finished.");
+		exiting_pool->finish();
+		memdelete(exiting_pool);
+		exiting_pool = nullptr;
+	}
+}
+
 } // namespace TestWorkerThreadPool

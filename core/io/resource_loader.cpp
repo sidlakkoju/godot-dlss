@@ -1582,7 +1582,7 @@ void ResourceLoader::clear_translation_remaps() {
 	}
 }
 
-void ResourceLoader::clear_thread_load_tasks() {
+void ResourceLoader::clear_thread_load_tasks(void (*p_answer_tasks_func)()) {
 	// Bring the thing down as quickly as possible without causing deadlocks or leaks.
 
 	MutexLock thread_load_lock(thread_load_mutex);
@@ -1612,6 +1612,9 @@ void ResourceLoader::clear_thread_load_tasks() {
 
 		if (MessageQueue::get_singleton()) {
 			MessageQueue::get_singleton()->flush();
+		}
+		if (p_answer_tasks_func) {
+			p_answer_tasks_func();
 		}
 
 		OS::get_singleton()->delay_usec(1000);

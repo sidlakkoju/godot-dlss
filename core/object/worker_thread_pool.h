@@ -119,6 +119,7 @@ private:
 		bool pre_exited_languages : 1;
 		bool exited_languages : 1;
 		bool has_pump_task : 1; // Threads can only have one pump task.
+		bool waiting : 1; // Blocked on the condition variable, rather than running a task.
 		Task *current_task = nullptr;
 		Task *awaited_task = nullptr; // Null if not awaiting the condition variable, or special value (YIELDING).
 		ConditionVariable cond_var;
@@ -129,7 +130,8 @@ private:
 				yield_is_over(false),
 				pre_exited_languages(false),
 				exited_languages(false),
-				has_pump_task(false) {}
+				has_pump_task(false),
+				waiting(false) {}
 	};
 
 	TightLocalVector<ThreadData> threads;
@@ -221,6 +223,7 @@ private:
 
 	void _switch_runlevel(Runlevel p_runlevel);
 	bool _handle_runlevel(ThreadData *p_thread_data, MutexLock<BinaryMutex> &p_lock);
+	bool _has_pending_work() const;
 
 #ifdef THREADS_ENABLED
 	static uint32_t _thread_enter_unlock_allowance_zone(THREADING_NAMESPACE::unique_lock<THREADING_NAMESPACE::mutex> &p_ulock);
@@ -296,7 +299,8 @@ public:
 #endif
 
 	void init(int p_thread_count = -1, float p_low_priority_task_ratio = 0.3);
-	void exit_languages_threads();
+	// Tasks still running may need the calling thread to answer them. The callback is where it can do that.
+	void exit_languages_threads(void (*p_answer_tasks_func)() = nullptr);
 	void finish();
 	WorkerThreadPool(bool p_singleton = true);
 	~WorkerThreadPool();
