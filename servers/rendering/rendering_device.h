@@ -120,6 +120,9 @@ public:
 	};
 
 private:
+	// Async texture creation can add dependencies while the render thread waits for a swap chain image.
+	// Take the device lock first when both are needed. Freeing and updating dependencies can recurse.
+	Mutex dependency_mutex;
 	HashMap<RID, HashSet<RID>> dependency_map; // IDs to IDs that depend on it.
 	HashMap<RID, HashSet<RID>> reverse_dependency_map; // Same as above, but in reverse.
 
