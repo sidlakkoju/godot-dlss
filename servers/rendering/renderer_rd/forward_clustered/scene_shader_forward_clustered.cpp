@@ -35,6 +35,7 @@
 #include "servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.h"
 #include "servers/rendering/renderer_rd/renderer_compositor_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
+#include "servers/rendering/rendering_server.h"
 
 using namespace RendererSceneRenderImplementation;
 
@@ -44,7 +45,6 @@ void SceneShaderForwardClustered::ShaderData::set_code(const String &p_code) {
 	code = p_code;
 	ubo_size = 0;
 	uniforms.clear();
-	_clear_vertex_input_mask_cache();
 
 	if (code.is_empty()) {
 		return; //just invalid, but no error
@@ -181,6 +181,7 @@ void SceneShaderForwardClustered::ShaderData::set_code(const String &p_code) {
 		if (version.is_valid()) {
 			SceneShaderForwardClustered::singleton->shader.version_free(version);
 			version = RID();
+			_clear_shader_rid_cache();
 		}
 		ERR_FAIL_MSG("Shader compilation failed.");
 	}
@@ -232,6 +233,8 @@ void SceneShaderForwardClustered::ShaderData::set_code(const String &p_code) {
 	print_line("\n**fragment_globals:\n" + gen_code.stage_globals[ShaderCompiler::STAGE_FRAGMENT]);
 #endif
 	SceneShaderForwardClustered::singleton->shader.version_set_code(version, gen_code.code, gen_code.uniforms, gen_code.stage_globals[ShaderCompiler::STAGE_VERTEX], gen_code.stage_globals[ShaderCompiler::STAGE_FRAGMENT], gen_code.defines);
+	// Loading threads could still resolve the old shader until here. Pipelines are cleared further down.
+	_clear_shader_rid_cache();
 
 	ubo_size = gen_code.uniform_total_size;
 	ubo_offsets = gen_code.uniform_offsets;
@@ -329,6 +332,12 @@ uint16_t SceneShaderForwardClustered::ShaderData::_get_shader_version(PipelineVe
 }
 
 void SceneShaderForwardClustered::ShaderData::_create_pipeline(PipelineKey p_pipeline_key) {
+	if (p_pipeline_key.shader_generation != shader_generation.load(std::memory_order_acquire)) {
+		// The shader was edited after this was requested, and its RID may be gone. Nothing looks for this hash anymore.
+		pipeline_hash_map.add_compiled_pipeline(p_pipeline_key.hash(), RID());
+		return;
+	}
+
 #if PRINT_PIPELINE_COMPILATION_KEYS
 	print_line(
 			"HASH:", p_pipeline_key.hash(),
@@ -528,11 +537,14 @@ RID SceneShaderForwardClustered::ShaderData::_get_shader_variant(uint16_t p_shad
 	}
 }
 
-void SceneShaderForwardClustered::ShaderData::_clear_vertex_input_mask_cache() {
+void SceneShaderForwardClustered::ShaderData::_clear_shader_rid_cache() {
+	MutexLock lock(shader_rids_mutex);
 	for (uint32_t i = 0; i < VERTEX_INPUT_MASKS_SIZE; i++) {
-		shader_rids[i].store(0);
-		vertex_input_masks[i].store(0);
+		shader_rids[i].store(0, std::memory_order_relaxed);
 	}
+	shader_error_printed.store(false, std::memory_order_relaxed);
+	// Last, so a thread that sees the new generation can't see an old RID.
+	shader_generation.fetch_add(1, std::memory_order_release);
 }
 
 RID SceneShaderForwardClustered::ShaderData::get_shader_variant(PipelineVersion p_pipeline_version, uint32_t p_color_pass_flags, bool p_ubershader) const {
@@ -541,21 +553,34 @@ RID SceneShaderForwardClustered::ShaderData::get_shader_variant(PipelineVersion 
 
 uint64_t SceneShaderForwardClustered::ShaderData::get_vertex_input_mask(PipelineKey &r_key) {
 	const uint16_t shader_version = _get_shader_version(r_key.version, r_key.color_pass_flags, r_key.ubershader);
+	// Before the RID, so an old RID never gets a new generation.
+	r_key.shader_generation = shader_generation.load(std::memory_order_acquire);
 	r_key.shader_rid = RID::from_uint64(shader_rids[shader_version].load(std::memory_order_acquire));
 	if (r_key.shader_rid.is_valid()) {
 		return vertex_input_masks[shader_version].load(std::memory_order_relaxed);
 	}
 
+	if (!RenderingServer::get_singleton()->is_on_render_thread() && !is_valid(false)) {
+		// Edited since the loading thread checked it. Only the render thread can free the old shaders.
+		return 0;
+	}
+
 	r_key.shader_rid = _get_shader_variant(shader_version);
 	if (r_key.shader_rid.is_null()) {
-		ERR_PRINT_ONCE("Failed to resolve a Forward+ pipeline shader.");
+		if (!shader_error_printed.exchange(true, std::memory_order_relaxed)) {
+			ERR_PRINT(vformat("Failed to resolve a Forward+ pipeline shader: \"%s\".", path));
+		}
 		return 0;
 	}
 	const uint64_t input_mask = RD::get_singleton()->shader_get_vertex_input_attribute_mask(r_key.shader_rid);
 	if (input_mask != 0) {
-		// Publish the mask before the RID so concurrent readers can use the pair.
-		vertex_input_masks[shader_version].store(input_mask, std::memory_order_relaxed);
-		shader_rids[shader_version].store(r_key.shader_rid.get_id(), std::memory_order_release);
+		MutexLock lock(shader_rids_mutex);
+		// If the shader was edited meanwhile, this RID is about to be freed.
+		if (shader_generation.load(std::memory_order_relaxed) == r_key.shader_generation) {
+			// Publish the mask before the RID so concurrent readers can use the pair.
+			vertex_input_masks[shader_version].store(input_mask, std::memory_order_relaxed);
+			shader_rids[shader_version].store(r_key.shader_rid.get_id(), std::memory_order_release);
+		}
 	}
 	return input_mask;
 }
