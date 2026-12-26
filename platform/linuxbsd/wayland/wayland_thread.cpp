@@ -6361,10 +6361,15 @@ void WaylandThread::destroy() {
 	if (wl_display && events_thread.is_started()) {
 		thread_data.thread_done.set();
 
-		// By sending a roundtrip message we're unblocking the polling thread so that
-		// it can realize that it's done and also handle every event that's left.
-		wl_display_roundtrip(wl_display);
+		{
+			// By sending a roundtrip message we're unblocking the polling thread so that
+			// it can realize that it's done and also handle every event that's left.
+			// Without the mutex, that thread could take the reply we're waiting for.
+			MutexLock mutex_lock(mutex);
+			wl_display_roundtrip(wl_display);
+		}
 
+		// The thread might need the mutex one last time.
 		events_thread.wait_to_finish();
 	}
 
