@@ -278,6 +278,7 @@ public:
 	// Use it when the caller holds a lock that the workers may be waiting for, since none may be left to run the group.
 	// The elements must not wait for the pool, and must not take a lock that the caller holds. Otherwise this can deadlock.
 	// They can run on any thread, even the main one, and don't get the clean thread state that tasks start with.
+	// The mutexes of the caller's unlock allowance zones are released while they run, so they can't rely on those being held.
 	// Groups added with a Callable are only waited for.
 	void complete_group_task(GroupID p_group);
 

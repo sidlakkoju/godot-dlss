@@ -55,6 +55,8 @@ DEVICE_FUNCTIONS = ["shader_compile_spirv_from_source", "shader_compile_binary_f
 VERIFIED = {
     # 4.8-dlss.1
     "e169fff3ca62b03b71401c7cbefe6d3c6c17fc63c4f1fe44767893235cce895b": "7a0f5b2917b2650607b53646344bc82333d4c242",
+    # The thread that needs a shader helps compile it.
+    "4a800a25144e54247a6a9bc4e5eb4e56bee9510b69c9c34a5b1ed16c3f19579c": "7a0f5b2917b2650607b53646344bc82333d4c242",
 }
 
 
