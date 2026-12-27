@@ -94,18 +94,23 @@ private:
 	static void _compile_task(void *p_userdata) {
 		TaskData *data = static_cast<TaskData *>(p_userdata);
 		TaskState *state = data->state;
-		bool cleared = false;
+		bool dropped = false;
 
 		{
 			MutexLock lock(state->mutex);
 			// The map, the object and the shader may be gone if the pipelines were cleared after this was queued.
-			cleared = data->epoch != state->epoch;
-			if (!cleared) {
+			dropped = data->epoch != state->epoch;
+			if (!dropped && _is_exiting()) {
+				// Nothing will draw with it. Whoever waits for this task only needs it to finish.
+				state->unfinished.erase(data->key_hash);
+				dropped = true;
+			}
+			if (!dropped) {
 				state->running++;
 			}
 		}
 
-		if (!cleared) {
+		if (!dropped) {
 			const uint32_t previous_epoch = running_task_epoch;
 			running_task_epoch = data->epoch;
 			(data->creation_object->*data->creation_function)(data->key);
@@ -123,6 +128,11 @@ private:
 
 		_unreference_task_state(state);
 		memdelete(data);
+	}
+
+	static bool _is_exiting() {
+		const RD *rd = RD::get_singleton();
+		return rd == nullptr || rd->is_background_pipeline_compilation_stopped();
 	}
 
 	static void _unreference_task_state(TaskState *p_state) {
@@ -173,6 +183,10 @@ public:
 	// Start compilation of a pipeline ahead of time in the background. Returns true if the compilation was started, false if it wasn't required. Source is only used for collecting statistics.
 	void compile_pipeline(const Key &p_key, uint32_t p_key_hash, RSE::PipelineSource p_source, bool p_high_priority) {
 		DEV_ASSERT((creation_object != nullptr) && (creation_function != nullptr) && "Creation object and function was not set before attempting to compile a pipeline.");
+
+		if (unlikely(_is_exiting())) {
+			return;
+		}
 
 		MutexLock local_lock(local_mutex);
 		if (compilation_set.has(p_key_hash)) {
