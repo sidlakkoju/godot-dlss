@@ -13,7 +13,9 @@ and Linux. It takes the place of FSR 2 on supported graphics cards, and
 everything else keeps using FSR 2. DLSS is off unless you compile it in and
 your project turns it on. Without `dlss=yes` you get a normal Godot build.
 
-There are no binary downloads. [Licensing](#licensing) explains why.
+There are no binary downloads with DLSS. [Licensing](#licensing) explains why.
+Releases can include a [Web export template](#web-export-template), which has no
+NVIDIA code.
 
 ## Requirements
 
@@ -76,6 +78,19 @@ The build leaves these files in `bin/` next to the engine:
 
 - `nvngx_dlss.dll` or `libnvidia-ngx-dlss.so`, the runtime DLSS needs
 - `NVIDIA-RTX-SDK-LICENSE.txt`, its license
+
+### Web export template
+
+The fork also has changes that make Web games start faster. The `Web template`
+workflow builds the template for GDExtension without threads. To build one
+yourself, activate Emscripten 6.0.12 and run:
+
+```sh
+python misc/scripts/build_web_template.py web_dlink_nothreads_release.zip
+```
+
+The workflow prints the SHA-256 of its file. Yours can differ, because the engine
+embeds data that Python compresses, and zlib versions compress differently.
 
 ## Using DLSS in a project
 
