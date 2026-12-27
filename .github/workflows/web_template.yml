@@ -1,0 +1,70 @@
+name: Web template
+on:
+  push:
+    branches: ["*-dlss"]
+    tags: ["*-dlss.*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}|${{ github.ref_name }}
+  cancel-in-progress: true
+
+jobs:
+  # The Web build has no NVIDIA code, so this template can be published. To publish it, attach the
+  # file to the release of the commit it was built from. The run for the release's tag should then
+  # print the same SHA-256.
+  template:
+    name: Web template for GDExtension without threads
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      # The commit is part of the engine's version. For a pull request, use its own commit rather than
+      # the temporary merge.
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+
+      - name: Set up Emscripten
+        uses: emscripten-core/setup-emsdk@v16
+        with:
+          version: 6.0.12
+          no-cache: true
+
+      - name: Restore Godot build cache
+        uses: ./.github/actions/godot-cache-restore
+        with:
+          cache-name: web-template-dlink-nothreads
+        continue-on-error: true
+
+      - name: Setup Python and SCons
+        uses: ./.github/actions/godot-deps
+
+      - name: Build
+        run: |
+          set -o pipefail
+          python misc/scripts/build_web_template.py web_dlink_nothreads_release.zip \
+            "cache_path=$GITHUB_WORKSPACE/.scons_cache/" | tee build.log
+          {
+            echo "Built from $(git rev-parse HEAD) with Emscripten 6.0.12."
+            echo '```'
+            tail -n 9 build.log
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Save Godot build cache
+        uses: ./.github/actions/godot-cache-save
+        with:
+          cache-name: web-template-dlink-nothreads
+        continue-on-error: true
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: web_dlink_nothreads_release
+          path: web_dlink_nothreads_release.zip
+          if-no-files-found: error
+          retention-days: 90
