@@ -54,6 +54,41 @@ WorkerThreadPool *WorkerThreadPool::singleton = nullptr;
 thread_local WorkerThreadPool::UnlockableLocks WorkerThreadPool::unlockable_locks[MAX_UNLOCKABLE_LOCKS];
 #endif
 
+// Runs elements until all of them have been started. Other threads can be doing the same.
+void WorkerThreadPool::_process_group_elements(Group *p_group, const Callable &p_callable) {
+	bool do_post = false;
+
+	while (true) {
+		uint32_t work_index = p_group->index.postincrement();
+
+		if (work_index >= p_group->max) {
+			break;
+		}
+		if (p_group->native_func) {
+			p_group->native_func(p_group->native_func_userdata, work_index);
+		} else if (p_group->template_userdata) {
+			p_group->template_userdata->callback_indexed(work_index);
+		} else {
+			p_callable.call(work_index);
+		}
+
+		// This is the only way to ensure posting is done when all tasks are really complete.
+		uint32_t completed_amount = p_group->completed_index.increment();
+
+		if (completed_amount == p_group->max) {
+			do_post = true;
+		}
+	}
+
+	if (do_post) {
+		if (p_group->template_userdata) {
+			memdelete(p_group->template_userdata); // This is no longer needed at this point, so get rid of it.
+		}
+		p_group->done_semaphore.post();
+		p_group->completed.set_to(true);
+	}
+}
+
 void WorkerThreadPool::_process_task(Task *p_task) {
 #ifdef THREADS_ENABLED
 	int pool_thread_index = thread_ids[Thread::get_caller_id()];
@@ -92,38 +127,8 @@ void WorkerThreadPool::_process_task(Task *p_task) {
 
 	if (p_task->group) {
 		// Handling a group
-		bool do_post = false;
+		_process_group_elements(p_task->group, p_task->callable);
 
-		while (true) {
-			uint32_t work_index = p_task->group->index.postincrement();
-
-			if (work_index >= p_task->group->max) {
-				break;
-			}
-			if (p_task->native_group_func) {
-				p_task->native_group_func(p_task->native_func_userdata, work_index);
-			} else if (p_task->template_userdata) {
-				p_task->template_userdata->callback_indexed(work_index);
-			} else {
-				p_task->callable.call(work_index);
-			}
-
-			// This is the only way to ensure posting is done when all tasks are really complete.
-			uint32_t completed_amount = p_task->group->completed_index.increment();
-
-			if (completed_amount == p_task->group->max) {
-				do_post = true;
-			}
-		}
-
-		if (do_post && p_task->template_userdata) {
-			memdelete(p_task->template_userdata); // This is no longer needed at this point, so get rid of it.
-		}
-
-		if (do_post) {
-			p_task->group->done_semaphore.post();
-			p_task->group->completed.set_to(true);
-		}
 		uint32_t max_users = p_task->group->tasks_used + 1; // Add 1 because the thread waiting for it is also user. Read before to avoid another thread freeing task after increment.
 		uint32_t finished_users = p_task->group->finished.increment();
 
@@ -691,15 +696,15 @@ WorkerThreadPool::GroupID WorkerThreadPool::_add_group_task(const Callable &p_ca
 
 	} else {
 		group->tasks_used = p_tasks;
+		group->native_func = p_func;
+		group->native_func_userdata = p_userdata;
+		group->template_userdata = p_template_userdata;
 		tasks_posted = (Task **)alloca(sizeof(Task *) * p_tasks);
 		for (int i = 0; i < p_tasks; i++) {
 			Task *task = task_allocator.alloc();
-			task->native_group_func = p_func;
-			task->native_func_userdata = p_userdata;
 			task->description = p_description;
 			task->group = group;
 			task->callable = p_callable;
-			task->template_userdata = p_template_userdata;
 			tasks_posted[i] = task;
 			// No task ID is used.
 		}
@@ -737,21 +742,26 @@ bool WorkerThreadPool::is_group_task_completed(GroupID p_group) const {
 	return (*groupp)->completed.is_set();
 }
 
-void WorkerThreadPool::wait_for_group_task_completion(GroupID p_group) {
+void WorkerThreadPool::_wait_for_group(GroupID p_group, bool p_run_elements) {
 #ifdef THREADS_ENABLED
-	task_mutex.lock();
-	Group **groupp = groups.getptr(p_group);
-	task_mutex.unlock();
-	if (!groupp) {
-		ERR_FAIL_MSG("Invalid Group ID.");
+	Group *group = nullptr;
+	{
+		MutexLock task_lock(task_mutex);
+		Group **groupp = groups.getptr(p_group);
+		if (groupp) {
+			group = *groupp;
+		}
 	}
+	ERR_FAIL_NULL_MSG(group, "Invalid Group ID.");
 
 	{
-		Group *group = *groupp;
-
 		if (this == singleton) {
 			_unlock_unlockable_mutexes();
 		}
+		if (p_run_elements && (group->native_func || group->template_userdata)) {
+			_process_group_elements(group, Callable());
+		}
+		// Other threads can still be running elements they started.
 		group->done_semaphore.wait();
 		if (this == singleton) {
 			_lock_unlockable_mutexes();
@@ -770,6 +780,14 @@ void WorkerThreadPool::wait_for_group_task_completion(GroupID p_group) {
 	MutexLock task_lock(task_mutex); // This mutex is needed when Physics 2D and/or 3D is selected to run on a separate thread.
 	groups.erase(p_group);
 #endif
+}
+
+void WorkerThreadPool::wait_for_group_task_completion(GroupID p_group) {
+	_wait_for_group(p_group, false);
+}
+
+void WorkerThreadPool::complete_group_task(GroupID p_group) {
+	_wait_for_group(p_group, true);
 }
 
 int WorkerThreadPool::get_thread_index() const {
