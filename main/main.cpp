@@ -5312,6 +5312,7 @@ void Main::cleanup(bool p_force) {
 		movie_writer = nullptr;
 	}
 
+#ifdef RD_ENABLED
 	// After a launch that compiled shaders, many pipelines can still be queued. Don't compile them just to exit.
 	if (RD::get_singleton()) {
 		if (rendering_server && !RenderingServer::get_singleton()->is_on_render_thread()) {
@@ -5320,6 +5321,7 @@ void Main::cleanup(bool p_force) {
 		}
 		RD::get_singleton()->stop_background_pipeline_compilation();
 	}
+#endif // RD_ENABLED
 
 	GDExtensionManager::get_singleton()->shutdown();
 
