@@ -5317,6 +5317,7 @@ void Main::cleanup(bool p_force) {
 	if (RD::get_singleton()) {
 		if (rendering_server && !RenderingServer::get_singleton()->is_on_render_thread()) {
 			// The last frame may still be waiting for its pipelines.
+			// This hangs if the render thread is itself waiting for something that only happens later in cleanup.
 			RenderingServer::get_singleton()->sync();
 		}
 		RD::get_singleton()->stop_background_pipeline_compilation();
