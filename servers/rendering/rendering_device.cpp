@@ -194,7 +194,7 @@ RenderingDevice *RenderingDevice::get_singleton() {
 /***************************/
 
 void RenderingDevice::_add_dependency(RID p_id, RID p_depends_on) {
-	_THREAD_SAFE_METHOD_
+	MutexLock dependency_lock(dependency_mutex);
 
 	HashSet<RID> *set = dependency_map.getptr(p_depends_on);
 	if (set == nullptr) {
@@ -211,6 +211,7 @@ void RenderingDevice::_add_dependency(RID p_id, RID p_depends_on) {
 
 void RenderingDevice::_remove_dependency(RID p_id, RID p_depends_on) {
 	_THREAD_SAFE_METHOD_
+	MutexLock dependency_lock(dependency_mutex);
 
 	HashSet<RID> *set = dependency_map.getptr(p_depends_on);
 	if (set != nullptr) {
@@ -225,6 +226,7 @@ void RenderingDevice::_remove_dependency(RID p_id, RID p_depends_on) {
 
 void RenderingDevice::_free_dependencies(RID p_id) {
 	_THREAD_SAFE_METHOD_
+	MutexLock dependency_lock(dependency_mutex);
 
 	// Direct dependencies must be freed.
 
@@ -252,6 +254,7 @@ void RenderingDevice::_free_dependencies(RID p_id) {
 }
 
 void RenderingDevice::_replace_dependency(RID p_dependent, RID p_old_dependency, RID p_new_dependency) {
+	// texture_replace_rid() holds both the device and dependency locks across the replacement.
 	// Remove the edge: p_old_dependency -> p_dependent.
 	{
 		HashSet<RID> *set = dependency_map.getptr(p_old_dependency);
@@ -7735,6 +7738,7 @@ bool RenderingDevice::_dependencies_make_mutable_recursive(RID p_id, RDG::Resour
 
 bool RenderingDevice::_dependencies_make_mutable(RID p_id, RDG::ResourceTracker *p_resource_tracker) {
 	_THREAD_SAFE_METHOD_
+	MutexLock dependency_lock(dependency_mutex);
 	return _dependencies_make_mutable_recursive(p_id, p_resource_tracker);
 }
 
@@ -7892,6 +7896,7 @@ void RenderingDevice::_free_internal(RID p_id) {
 
 void RenderingDevice::texture_replace_rid(RID p_old_texture, RID p_new_texture) {
 	_THREAD_SAFE_METHOD_
+	MutexLock dependency_lock(dependency_mutex);
 	ERR_FAIL_COND(p_old_texture == p_new_texture);
 
 	Texture *old_texture = texture_owner.get_or_null(p_old_texture);
@@ -9290,6 +9295,7 @@ void RenderingDevice::finalize() {
 	}
 
 	// All these should be clear at this point.
+	MutexLock dependency_lock(dependency_mutex);
 	ERR_FAIL_COND(dependency_map.size());
 	ERR_FAIL_COND(reverse_dependency_map.size());
 }
