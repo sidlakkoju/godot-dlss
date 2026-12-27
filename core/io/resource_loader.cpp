@@ -236,15 +236,17 @@ void ResourceLoader::LoadToken::clear() {
 				memdelete(task_if_unregistered);
 				task_if_unregistered = nullptr;
 			} else {
-				DEV_ASSERT(thread_load_tasks.has(local_path));
-				ThreadLoadTask &load_task = thread_load_tasks[local_path];
-				if (load_task.task_id && !load_task.awaited) {
-					task_to_await = load_task.task_id;
+				ThreadLoadTask *load_task = thread_load_tasks.getptr(local_path);
+				// After the cleanup on exit, the entry may be gone, or belong to another load.
+				if (load_task && load_task->load_token == this) {
+					if (load_task->task_id && !load_task->awaited) {
+						task_to_await = load_task->task_id;
+					}
+					// Removing a task which is still in progress would be catastrophic.
+					// Tokens must be alive until the task thread function is done.
+					DEV_ASSERT(load_task->status == THREAD_LOAD_FAILED || load_task->status == THREAD_LOAD_LOADED);
+					thread_load_tasks.erase(local_path);
 				}
-				// Removing a task which is still in progress would be catastrophic.
-				// Tokens must be alive until the task thread function is done.
-				DEV_ASSERT(load_task.status == THREAD_LOAD_FAILED || load_task.status == THREAD_LOAD_LOADED);
-				thread_load_tasks.erase(local_path);
 			}
 			local_path.clear(); // Mark as already cleared.
 			if (task_to_await) {
