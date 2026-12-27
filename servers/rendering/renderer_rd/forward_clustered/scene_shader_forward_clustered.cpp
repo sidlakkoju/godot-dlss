@@ -35,6 +35,7 @@
 #include "servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.h"
 #include "servers/rendering/renderer_rd/renderer_compositor_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
+#include "servers/rendering/rendering_server.h"
 
 using namespace RendererSceneRenderImplementation;
 
@@ -44,7 +45,6 @@ void SceneShaderForwardClustered::ShaderData::set_code(const String &p_code) {
 	code = p_code;
 	ubo_size = 0;
 	uniforms.clear();
-	_clear_vertex_input_mask_cache();
 
 	if (code.is_empty()) {
 		return; //just invalid, but no error
@@ -179,14 +179,22 @@ void SceneShaderForwardClustered::ShaderData::set_code(const String &p_code) {
 
 	if (err != OK) {
 		if (version.is_valid()) {
-			SceneShaderForwardClustered::singleton->shader.version_free(version);
+			// Keep the old version for the next edit that compiles. A loading thread can still be using it, or waiting for its mutex.
+			failed_edit_version = version;
 			version = RID();
+			_clear_shader_rid_cache();
+			pipeline_hash_map.clear_pipelines();
 		}
 		ERR_FAIL_MSG("Shader compilation failed.");
 	}
 
 	if (version.is_null()) {
-		version = SceneShaderForwardClustered::singleton->shader.version_create(false);
+		if (failed_edit_version.is_valid()) {
+			version = failed_edit_version;
+			failed_edit_version = RID();
+		} else {
+			version = SceneShaderForwardClustered::singleton->shader.version_create(false);
+		}
 	}
 
 	depth_draw = DepthDraw(depth_drawi);
@@ -232,6 +240,8 @@ void SceneShaderForwardClustered::ShaderData::set_code(const String &p_code) {
 	print_line("\n**fragment_globals:\n" + gen_code.stage_globals[ShaderCompiler::STAGE_FRAGMENT]);
 #endif
 	SceneShaderForwardClustered::singleton->shader.version_set_code(version, gen_code.code, gen_code.uniforms, gen_code.stage_globals[ShaderCompiler::STAGE_VERTEX], gen_code.stage_globals[ShaderCompiler::STAGE_FRAGMENT], gen_code.defines);
+	// Loading threads could still resolve the old shader until here. Pipelines are cleared further down.
+	_clear_shader_rid_cache();
 
 	ubo_size = gen_code.uniform_total_size;
 	ubo_offsets = gen_code.uniform_offsets;
@@ -329,6 +339,12 @@ uint16_t SceneShaderForwardClustered::ShaderData::_get_shader_version(PipelineVe
 }
 
 void SceneShaderForwardClustered::ShaderData::_create_pipeline(PipelineKey p_pipeline_key) {
+	if (p_pipeline_key.shader_generation != shader_generation.load(std::memory_order_acquire)) {
+		// The shader was edited after this was requested, and its RID may be gone. Nothing looks for this hash anymore.
+		pipeline_hash_map.add_compiled_pipeline(p_pipeline_key.hash(), RID());
+		return;
+	}
+
 #if PRINT_PIPELINE_COMPILATION_KEYS
 	print_line(
 			"HASH:", p_pipeline_key.hash(),
@@ -499,7 +515,8 @@ void SceneShaderForwardClustered::ShaderData::_create_pipeline(PipelineKey p_pip
 	sc.type = RD::PIPELINE_SPECIALIZATION_CONSTANT_TYPE_BOOL;
 	specialization_constants.push_back(sc);
 
-	RID shader_rid = get_shader_variant(p_pipeline_key.version, p_pipeline_key.color_pass_flags, p_pipeline_key.ubershader);
+	// Pipeline workers must not take a version mutex held by a thread waiting on shader jobs.
+	RID shader_rid = p_pipeline_key.shader_rid;
 	ERR_FAIL_COND(shader_rid.is_null());
 
 	RID pipeline = RD::get_singleton()->render_pipeline_create(shader_rid, p_pipeline_key.framebuffer_format_id, p_pipeline_key.vertex_format_id, primitive_rd, raster_state, multisample_state, depth_stencil_state, blend_state, 0, 0, specialization_constants);
@@ -527,35 +544,58 @@ RID SceneShaderForwardClustered::ShaderData::_get_shader_variant(uint16_t p_shad
 	}
 }
 
-void SceneShaderForwardClustered::ShaderData::_clear_vertex_input_mask_cache() {
+void SceneShaderForwardClustered::ShaderData::_clear_shader_rid_cache() {
+	MutexLock lock(shader_rids_mutex);
 	for (uint32_t i = 0; i < VERTEX_INPUT_MASKS_SIZE; i++) {
-		vertex_input_masks[i].store(0);
+		shader_rids[i].store(0, std::memory_order_relaxed);
 	}
+	shader_error_printed.store(false, std::memory_order_relaxed);
+	// Last, so a thread that sees the new generation can't see an old RID.
+	shader_generation.fetch_add(1, std::memory_order_release);
 }
 
 RID SceneShaderForwardClustered::ShaderData::get_shader_variant(PipelineVersion p_pipeline_version, uint32_t p_color_pass_flags, bool p_ubershader) const {
 	return _get_shader_variant(_get_shader_version(p_pipeline_version, p_color_pass_flags, p_ubershader));
 }
 
-uint64_t SceneShaderForwardClustered::ShaderData::get_vertex_input_mask(PipelineVersion p_pipeline_version, uint32_t p_color_pass_flags, bool p_ubershader) {
-	// Vertex input masks require knowledge of the shader. Since querying the shader can be expensive due to high contention and the necessary mutex, we cache the result instead.
-	uint16_t shader_version = _get_shader_version(p_pipeline_version, p_color_pass_flags, p_ubershader);
-	uint64_t input_mask = vertex_input_masks[shader_version].load(std::memory_order_relaxed);
-	if (input_mask == 0) {
-		RID shader_rid = _get_shader_variant(shader_version);
-		ERR_FAIL_COND_V(shader_rid.is_null(), 0);
-
-		input_mask = RD::get_singleton()->shader_get_vertex_input_attribute_mask(shader_rid);
-		vertex_input_masks[shader_version].store(input_mask, std::memory_order_relaxed);
+uint64_t SceneShaderForwardClustered::ShaderData::get_vertex_input_mask(PipelineKey &r_key) {
+	const uint16_t shader_version = _get_shader_version(r_key.version, r_key.color_pass_flags, r_key.ubershader);
+	// Before the RID, so an old RID never gets a new generation.
+	r_key.shader_generation = shader_generation.load(std::memory_order_acquire);
+	r_key.shader_rid = RID::from_uint64(shader_rids[shader_version].load(std::memory_order_acquire));
+	if (r_key.shader_rid.is_valid()) {
+		return vertex_input_masks[shader_version].load(std::memory_order_relaxed);
 	}
 
+	if (!RenderingServer::get_singleton()->is_on_render_thread() && !is_valid(false)) {
+		// Edited since the loading thread checked it. Only the render thread can free the old shaders.
+		return 0;
+	}
+
+	r_key.shader_rid = _get_shader_variant(shader_version);
+	if (r_key.shader_rid.is_null()) {
+		if (!shader_error_printed.exchange(true, std::memory_order_relaxed)) {
+			ERR_PRINT(vformat("Failed to resolve a Forward+ pipeline shader: \"%s\".", path));
+		}
+		return 0;
+	}
+	const uint64_t input_mask = RD::get_singleton()->shader_get_vertex_input_attribute_mask(r_key.shader_rid);
+	if (input_mask != 0) {
+		MutexLock lock(shader_rids_mutex);
+		// If the shader was edited meanwhile, this RID is about to be freed.
+		if (shader_generation.load(std::memory_order_relaxed) == r_key.shader_generation) {
+			// Publish the mask before the RID so concurrent readers can use the pair.
+			vertex_input_masks[shader_version].store(input_mask, std::memory_order_relaxed);
+			shader_rids[shader_version].store(r_key.shader_rid.get_id(), std::memory_order_release);
+		}
+	}
 	return input_mask;
 }
 
-bool SceneShaderForwardClustered::ShaderData::is_valid() const {
+bool SceneShaderForwardClustered::ShaderData::is_valid(bool p_allow_refresh) const {
 	if (version.is_valid()) {
 		ERR_FAIL_NULL_V(SceneShaderForwardClustered::singleton, false);
-		return SceneShaderForwardClustered::singleton->shader.version_is_valid(version);
+		return SceneShaderForwardClustered::singleton->shader.version_is_valid(version, p_allow_refresh);
 	} else {
 		return false;
 	}
@@ -570,9 +610,11 @@ SceneShaderForwardClustered::ShaderData::ShaderData() :
 SceneShaderForwardClustered::ShaderData::~ShaderData() {
 	pipeline_hash_map.clear_pipelines();
 
-	if (version.is_valid()) {
+	// At most one of these is valid.
+	const RID last_version = version.is_valid() ? version : failed_edit_version;
+	if (last_version.is_valid()) {
 		ERR_FAIL_NULL(SceneShaderForwardClustered::singleton);
-		SceneShaderForwardClustered::singleton->shader.version_free(version);
+		SceneShaderForwardClustered::singleton->shader.version_free(last_version);
 	}
 }
 
@@ -594,6 +636,9 @@ void SceneShaderForwardClustered::MaterialData::set_next_pass(RID p_pass) {
 bool SceneShaderForwardClustered::MaterialData::update_parameters(const HashMap<StringName, Variant> &p_parameters, bool p_uniform_dirty, bool p_textures_dirty) {
 	if (shader_data->version.is_valid()) {
 		RID shader_rid = SceneShaderForwardClustered::singleton->shader.version_get_shader(shader_data->version, 0);
+		if (shader_rid.is_null()) {
+			return false;
+		}
 
 		MutexLock lock(SceneShaderForwardClustered::singleton_mutex);
 		return update_parameters_uniform_set(p_parameters, p_uniform_dirty, p_textures_dirty, shader_data->uniforms, shader_data->ubo_offsets.ptr(), shader_data->texture_uniforms, shader_data->default_texture_params, shader_data->ubo_size, uniform_set, shader_rid, RenderForwardClustered::MATERIAL_UNIFORM_SET, true, true);
@@ -677,14 +722,17 @@ void SceneShaderForwardClustered::init(const String p_defines) {
 
 			// Assign a group based on what features this pass contains.
 			ShaderGroup group = SHADER_GROUP_BASE;
-			bool advanced_group = (i & SHADER_COLOR_PASS_FLAG_SEPARATE_SPECULAR) || (i & SHADER_COLOR_PASS_FLAG_LIGHTMAP) || (i & SHADER_COLOR_PASS_FLAG_MOTION_VECTORS);
-			bool multiview_group = i & SHADER_COLOR_PASS_FLAG_MULTIVIEW;
-			if (advanced_group && multiview_group) {
+			const bool advanced_group = (i & SHADER_COLOR_PASS_FLAG_SEPARATE_SPECULAR) || (i & SHADER_COLOR_PASS_FLAG_LIGHTMAP);
+			const bool multiview_group = i & SHADER_COLOR_PASS_FLAG_MULTIVIEW;
+			const bool motion_vectors = i & SHADER_COLOR_PASS_FLAG_MOTION_VECTORS;
+			if (multiview_group && (advanced_group || motion_vectors)) {
 				group = SHADER_GROUP_ADVANCED_MULTIVIEW;
 			} else if (advanced_group) {
 				group = SHADER_GROUP_ADVANCED;
 			} else if (multiview_group) {
 				group = SHADER_GROUP_MULTIVIEW;
+			} else if (motion_vectors) {
+				group = SHADER_GROUP_MOTION_VECTORS;
 			}
 
 			shader_versions.push_back(ShaderRD::VariantDefine(group, version, false));
@@ -695,7 +743,7 @@ void SceneShaderForwardClustered::init(const String p_defines) {
 		shader.initialize(shader_versions, p_defines, Vector<RD::PipelineImmutableSampler>(), dynamic_buffers);
 
 		if (RendererCompositorRD::get_singleton()->is_xr_enabled()) {
-			shader.enable_group(SHADER_GROUP_MULTIVIEW);
+			enable_multiview_shader_group();
 		}
 	}
 
@@ -1038,12 +1086,25 @@ void SceneShaderForwardClustered::set_default_specialization(const ShaderSpecial
 
 void SceneShaderForwardClustered::enable_multiview_shader_group() {
 	shader.enable_group(SHADER_GROUP_MULTIVIEW);
+	// Pipeline precompilation combines features across views, in either activation order.
+	if (shader.is_group_enabled(SHADER_GROUP_MOTION_VECTORS)) {
+		enable_advanced_shader_group(true);
+	}
+}
+
+void SceneShaderForwardClustered::enable_motion_vectors_shader_group() {
+	if (is_multiview_shader_group_enabled()) {
+		enable_advanced_shader_group(true);
+	} else {
+		shader.enable_group(SHADER_GROUP_MOTION_VECTORS);
+	}
 }
 
 void SceneShaderForwardClustered::enable_advanced_shader_group(bool p_needs_multiview) {
-	if (p_needs_multiview || RendererCompositorRD::get_singleton()->is_xr_enabled()) {
+	if (p_needs_multiview || is_multiview_shader_group_enabled()) {
 		shader.enable_group(SHADER_GROUP_ADVANCED_MULTIVIEW);
 	}
+	shader.enable_group(SHADER_GROUP_MOTION_VECTORS);
 	shader.enable_group(SHADER_GROUP_ADVANCED);
 }
 

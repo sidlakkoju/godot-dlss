@@ -5262,6 +5262,27 @@ void Main::force_redraw() {
 	force_redraw_requested = true;
 }
 
+// Once the main loop has ended, nothing on this thread runs the requests other threads make to the servers.
+// Tasks waiting for the result would never finish.
+static void _answer_server_requests() {
+	// Servers with a thread of their own still answer by themselves. Don't risk blocking on them.
+	if (rendering_server && RenderingServer::get_singleton()->is_on_render_thread()) {
+		RenderingServer::get_singleton()->sync();
+	}
+#ifndef PHYSICS_3D_DISABLED
+	if (PhysicsServer3D::get_singleton() && !GLOBAL_GET("physics/3d/run_on_separate_thread")) {
+		PhysicsServer3D::get_singleton()->sync();
+		PhysicsServer3D::get_singleton()->end_sync();
+	}
+#endif // PHYSICS_3D_DISABLED
+#ifndef PHYSICS_2D_DISABLED
+	if (PhysicsServer2D::get_singleton() && !GLOBAL_GET("physics/2d/run_on_separate_thread")) {
+		PhysicsServer2D::get_singleton()->sync();
+		PhysicsServer2D::get_singleton()->end_sync();
+	}
+#endif // PHYSICS_2D_DISABLED
+}
+
 /* Engine deinitialization
  *
  * Responsible for freeing all the memory allocated by previous setup steps,
@@ -5291,6 +5312,18 @@ void Main::cleanup(bool p_force) {
 		movie_writer = nullptr;
 	}
 
+#ifdef RD_ENABLED
+	// After a launch that compiled shaders, many pipelines can still be queued. Don't compile them just to exit.
+	if (RD::get_singleton()) {
+		if (rendering_server && !RenderingServer::get_singleton()->is_on_render_thread()) {
+			// The last frame may still be waiting for its pipelines.
+			// This hangs if the render thread is itself waiting for something that only happens later in cleanup.
+			RenderingServer::get_singleton()->sync();
+		}
+		RD::get_singleton()->stop_background_pipeline_compilation();
+	}
+#endif // RD_ENABLED
+
 	GDExtensionManager::get_singleton()->shutdown();
 
 	if (TextServerManager::get_singleton()) {
@@ -5299,7 +5332,7 @@ void Main::cleanup(bool p_force) {
 		}
 	}
 
-	ResourceLoader::clear_thread_load_tasks();
+	ResourceLoader::clear_thread_load_tasks(_answer_server_requests);
 
 	ResourceLoader::remove_custom_loaders();
 	ResourceSaver::remove_custom_savers();
@@ -5323,7 +5356,7 @@ void Main::cleanup(bool p_force) {
 
 	ResourceLoader::clear_translation_remaps();
 
-	WorkerThreadPool::get_singleton()->exit_languages_threads();
+	WorkerThreadPool::get_singleton()->exit_languages_threads(_answer_server_requests);
 
 	ScriptServer::finish_languages();
 

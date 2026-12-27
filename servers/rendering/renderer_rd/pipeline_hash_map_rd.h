@@ -31,12 +31,15 @@
 #pragma once
 
 #include "core/object/worker_thread_pool.h"
+#include "core/os/condition_variable.h"
 #include "core/os/mutex.h"
 #include "core/templates/hash_map.h"
+#include "core/templates/hash_set.h"
 #include "core/templates/local_vector.h"
 #include "core/templates/rb_map.h"
 #include "core/templates/rb_set.h"
 #include "core/templates/rid.h"
+#include "core/templates/safe_refcount.h"
 #include "core/templates/vector.h"
 #include "servers/rendering/rendering_device.h"
 #include "servers/rendering/rendering_server_enums.h"
@@ -51,11 +54,97 @@ private:
 	Mutex *compilations_mutex = nullptr;
 	uint32_t *compilations = nullptr;
 	RBMap<uint32_t, RID> hash_map;
-	LocalVector<Pair<uint32_t, RID>> compiled_queue;
+
+	struct CompiledPipeline {
+		uint32_t hash = 0;
+		RID pipeline;
+		uint32_t epoch = 0;
+	};
+
+	LocalVector<CompiledPipeline> compiled_queue;
 	Mutex compiled_queue_mutex;
 	RBSet<uint32_t> compilation_set;
 	HashMap<uint32_t, WorkerThreadPool::TaskID> compilation_tasks;
 	Mutex local_mutex;
+
+	// Shared with the queued tasks, which can outlive the map.
+	struct TaskState {
+		SafeRefCount refcount;
+		BinaryMutex mutex;
+		ConditionVariable retired;
+		uint32_t epoch = 0; // Increased every time the pipelines are cleared.
+		uint32_t running = 0; // Running tasks from the current epoch.
+		uint32_t retiring = 0; // Running tasks from earlier epochs.
+		HashSet<uint32_t> unfinished; // Pipelines from the current epoch that are queued or running.
+	};
+
+	struct TaskData {
+		TaskState *state = nullptr;
+		CreationClass *creation_object = nullptr;
+		CreationFunction creation_function = nullptr;
+		Key key;
+		uint32_t key_hash = 0;
+		uint32_t epoch = 0;
+	};
+
+	TaskState *task_state = nullptr;
+
+	inline static thread_local uint32_t running_task_epoch = 0;
+
+	static void _compile_task(void *p_userdata) {
+		TaskData *data = static_cast<TaskData *>(p_userdata);
+		TaskState *state = data->state;
+		bool dropped = false;
+
+		{
+			MutexLock lock(state->mutex);
+			// The map, the object and the shader may be gone if the pipelines were cleared after this was queued.
+			dropped = data->epoch != state->epoch;
+			if (!dropped && _is_exiting()) {
+				// Nothing will draw with it. Whoever waits for this task only needs it to finish.
+				state->unfinished.erase(data->key_hash);
+				dropped = true;
+			}
+			if (!dropped) {
+				state->running++;
+			}
+		}
+
+		if (!dropped) {
+			const uint32_t previous_epoch = running_task_epoch;
+			running_task_epoch = data->epoch;
+			(data->creation_object->*data->creation_function)(data->key);
+			running_task_epoch = previous_epoch;
+
+			MutexLock lock(state->mutex);
+			if (data->epoch == state->epoch) {
+				state->running--;
+				state->unfinished.erase(data->key_hash);
+			} else {
+				state->retiring--;
+				state->retired.notify_all();
+			}
+		}
+
+		_unreference_task_state(state);
+		memdelete(data);
+	}
+
+	static bool _is_exiting() {
+		const RD *rd = RD::get_singleton();
+		return rd == nullptr || rd->is_background_pipeline_compilation_stopped();
+	}
+
+	static void _unreference_task_state(TaskState *p_state) {
+		if (p_state->refcount.unref()) {
+			memdelete(p_state);
+		}
+	}
+
+	bool _is_unfinished(uint32_t p_key_hash) const {
+		MutexLock lock(task_state->mutex);
+		return task_state->unfinished.has(p_key_hash);
+	}
 
 	bool _add_new_pipelines_to_map() {
 		thread_local Vector<uint32_t> hashes_added;
@@ -63,9 +152,9 @@ private:
 
 		{
 			MutexLock lock(compiled_queue_mutex);
-			for (const Pair<uint32_t, RID> &pair : compiled_queue) {
-				hash_map[pair.first] = pair.second;
-				hashes_added.push_back(pair.first);
+			for (const CompiledPipeline &compiled : compiled_queue) {
+				hash_map[compiled.hash] = compiled.pipeline;
+				hashes_added.push_back(compiled.hash);
 			}
 
 			compiled_queue.clear();
@@ -84,31 +173,20 @@ private:
 		return !hashes_added.is_empty();
 	}
 
-	void _wait_for_all_pipelines() {
-		thread_local LocalVector<WorkerThreadPool::TaskID> tasks_to_wait;
-		tasks_to_wait.clear();
-		{
-			MutexLock local_lock(local_mutex);
-			for (KeyValue<uint32_t, WorkerThreadPool::TaskID> key_value : compilation_tasks) {
-				tasks_to_wait.push_back(key_value.value);
-			}
-		}
-
-		for (WorkerThreadPool::TaskID task_id : tasks_to_wait) {
-			WorkerThreadPool::get_singleton()->wait_for_task_completion(task_id);
-		}
-	}
-
 public:
 	void add_compiled_pipeline(uint32_t p_hash, RID p_pipeline) {
 		compiled_queue_mutex.lock();
-		compiled_queue.push_back({ p_hash, p_pipeline });
+		compiled_queue.push_back({ p_hash, p_pipeline, running_task_epoch });
 		compiled_queue_mutex.unlock();
 	}
 
 	// Start compilation of a pipeline ahead of time in the background. Returns true if the compilation was started, false if it wasn't required. Source is only used for collecting statistics.
 	void compile_pipeline(const Key &p_key, uint32_t p_key_hash, RSE::PipelineSource p_source, bool p_high_priority) {
 		DEV_ASSERT((creation_object != nullptr) && (creation_function != nullptr) && "Creation object and function was not set before attempting to compile a pipeline.");
+
+		if (unlikely(_is_exiting())) {
+			return;
+		}
 
 		MutexLock local_lock(local_mutex);
 		if (compilation_set.has(p_key_hash)) {
@@ -148,7 +226,20 @@ public:
 #endif
 
 		// Queue a background compilation task.
-		WorkerThreadPool::TaskID task_id = WorkerThreadPool::get_singleton()->add_template_task(creation_object, creation_function, p_key, p_high_priority, "PipelineCompilation");
+		TaskData *data = memnew(TaskData);
+		data->state = task_state;
+		data->creation_object = creation_object;
+		data->creation_function = creation_function;
+		data->key = p_key;
+		data->key_hash = p_key_hash;
+		{
+			MutexLock lock(task_state->mutex);
+			data->epoch = task_state->epoch;
+			task_state->unfinished.insert(p_key_hash);
+		}
+		task_state->refcount.ref();
+
+		WorkerThreadPool::TaskID task_id = WorkerThreadPool::get_singleton()->add_native_task(&PipelineHashMapRD::_compile_task, data, p_high_priority, "PipelineCompilation");
 		compilation_tasks.insert(p_key_hash, task_id);
 	}
 
@@ -192,11 +283,15 @@ public:
 
 			if (p_wait_for_compilation) {
 				wait_for_pipeline(p_key_hash);
+				const bool unfinished = _is_unfinished(p_key_hash); // Before collecting the results, or it could finish in between.
 				_add_new_pipelines_to_map();
 
 				e = hash_map.find(p_key_hash);
 				if (e != nullptr) {
 					return e->value();
+				} else if (unfinished) {
+					// A loading thread is already waiting for this one, so there was no task left to wait for. Try again next time.
+					return RID();
 				} else {
 					// Pipeline could not be compiled due to an internal error. Store an empty RID so compilation is not attempted again.
 					hash_map[p_key_hash] = RID();
@@ -210,17 +305,49 @@ public:
 		}
 	}
 
-	// Delete all cached pipelines. Can stall if background compilation is in progress.
+	// Delete all cached pipelines. Waits for the pipelines being compiled, so none of them uses the shader once this returns.
+	// Pipelines still queued are dropped instead. Waiting for those can deadlock if all workers are waiting for this thread.
 	void clear_pipelines() {
-		_wait_for_all_pipelines();
-		_add_new_pipelines_to_map();
+		uint32_t epoch = 0;
+		{
+			// Together, so that a pipeline requested from now on is still known as submitted afterwards.
+			MutexLock local_lock(local_mutex);
+			compilation_set.clear();
+			compilation_tasks.clear();
+
+			MutexLock lock(task_state->mutex);
+			epoch = ++task_state->epoch;
+			task_state->retiring += task_state->running;
+			task_state->running = 0;
+			task_state->unfinished.clear();
+		}
+		{
+			MutexLock lock(task_state->mutex);
+			while (task_state->retiring > 0) {
+				task_state->retired.wait(lock);
+			}
+		}
+
+		{
+			MutexLock lock(compiled_queue_mutex);
+			uint32_t kept = 0;
+			for (const CompiledPipeline &compiled : compiled_queue) {
+				if (compiled.epoch == epoch) {
+					compiled_queue[kept++] = compiled;
+				} else if (compiled.pipeline.is_valid()) {
+					RD::get_singleton()->free_rid(compiled.pipeline);
+				}
+			}
+			compiled_queue.resize(kept);
+		}
 
 		for (KeyValue<uint32_t, RID> entry : hash_map) {
-			RD::get_singleton()->free_rid(entry.value);
+			if (entry.value.is_valid()) {
+				RD::get_singleton()->free_rid(entry.value);
+			}
 		}
 
 		hash_map.clear();
-		compilation_set.clear();
 	}
 
 	// Set the external pipeline compilations array to increase the counters on every time a pipeline is compiled.
@@ -234,9 +361,13 @@ public:
 		creation_function = p_creation_function;
 	}
 
-	PipelineHashMapRD() {}
+	PipelineHashMapRD() {
+		task_state = memnew(TaskState);
+		task_state->refcount.init();
+	}
 
 	~PipelineHashMapRD() {
 		clear_pipelines();
+		_unreference_task_state(task_state);
 	}
 };

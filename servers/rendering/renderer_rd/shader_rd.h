@@ -83,6 +83,8 @@ private:
 		Vector<CharString> custom_defines;
 		Vector<WorkerThreadPool::GroupID> group_compilation_tasks;
 		Vector<bool> group_loaded_from_cache;
+		Vector<bool> enabled_groups;
+		bool compilation_failed = false;
 
 		Vector<Vector<uint8_t>> variant_data;
 		Vector<RID> variants;
@@ -109,7 +111,7 @@ private:
 	void _allocate_placeholders(Version *p_version, int p_group);
 
 	RID_Owner<Version, true> version_owner;
-	Mutex versions_mutex;
+	mutable Mutex versions_mutex;
 	HashMap<RID, Mutex *> version_mutexes;
 
 	struct StageTemplate {
@@ -210,8 +212,8 @@ public:
 
 		if (version->dirty) {
 			_initialize_version(version);
-			for (int i = 0; i < group_enabled.size(); i++) {
-				if (!group_enabled[i]) {
+			for (int i = 0; i < version->enabled_groups.size(); i++) {
+				if (!version->enabled_groups[i]) {
 					_allocate_placeholders(version, i);
 					continue;
 				}
@@ -231,7 +233,8 @@ public:
 		return version->variants[p_variant];
 	}
 
-	bool version_is_valid(RID p_version);
+	// Refreshing a changed version frees its old shaders, which only the render thread can do.
+	bool version_is_valid(RID p_version, bool p_allow_refresh = true);
 
 	bool version_free(RID p_version);
 

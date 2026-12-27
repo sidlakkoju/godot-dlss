@@ -37,6 +37,7 @@
 #include "core/templates/rb_map.h"
 #include "core/templates/rb_set.h"
 #include "core/templates/rid_owner.h"
+#include "core/templates/safe_refcount.h"
 #include "core/variant/type_info.h"
 #include "core/variant/typed_array.h"
 #include "servers/display/display_server_enums.h"
@@ -1250,6 +1251,7 @@ private:
 	size_t pipeline_cache_size = 0;
 	String pipeline_cache_file_path;
 	WorkerThreadPool::TaskID pipeline_cache_save_task = WorkerThreadPool::INVALID_TASK_ID;
+	SafeFlag background_pipeline_compilation_stopped;
 
 	Vector<uint8_t> _load_pipeline_cache();
 	static void _save_pipeline_cache(void *p_data);
@@ -1311,6 +1313,11 @@ public:
 	void update_pipeline_cache(bool p_closing = false);
 
 	_FORCE_INLINE_ bool is_pipeline_cache_enabled() const { return pipeline_cache_enabled; }
+
+	// Drops the material pipelines that are still queued and ignores new ones. The ones being compiled finish as usual.
+	// It can't be undone, so it's only for `Main::cleanup()`.
+	void stop_background_pipeline_compilation() { background_pipeline_compilation_stopped.set(); }
+	_FORCE_INLINE_ bool is_background_pipeline_compilation_stopped() const { return background_pipeline_compilation_stopped.is_set(); }
 
 private:
 	/****************/

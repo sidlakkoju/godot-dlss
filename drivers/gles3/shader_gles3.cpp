@@ -715,6 +715,14 @@ void ShaderGLES3::_clear_version(Version *p_version) {
 
 void ShaderGLES3::_initialize_version(Version *p_version) {
 	ERR_FAIL_COND(p_version->variants.size() > 0);
+#ifdef WEB_ENABLED
+	if (name == "SceneShaderGLES3") {
+		// WebGL compiles scene specializations synchronously on first bind.
+		// If queued compilation is enabled, its fallback will need an eager default.
+		p_version->variants.resize(variant_count);
+		return;
+	}
+#endif
 	bool use_cache = shader_cache_dir_valid && !(feedback_count > 0 && GLES3::Config::get_singleton()->disable_transform_feedback_shader_cache);
 	if (use_cache && _load_from_cache(p_version)) {
 		return;

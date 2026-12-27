@@ -69,13 +69,16 @@ private:
 		SafeFlag completed;
 		SafeNumeric<uint32_t> finished;
 		uint32_t tasks_used = 0;
+		// What to run. These are here because the tasks may be gone while elements are still left to run.
+		void (*native_func)(void *, uint32_t) = nullptr;
+		void *native_func_userdata = nullptr;
+		BaseTemplateUserdata *template_userdata = nullptr; // Deleted by the thread that completes the last element.
 	};
 
 	struct Task {
 		TaskID self = -1;
 		Callable callable;
 		void (*native_func)(void *) = nullptr;
-		void (*native_group_func)(void *, uint32_t) = nullptr;
 		void *native_func_userdata = nullptr;
 		String description;
 		Semaphore done_semaphore; // For user threads awaiting.
@@ -119,6 +122,7 @@ private:
 		bool pre_exited_languages : 1;
 		bool exited_languages : 1;
 		bool has_pump_task : 1; // Threads can only have one pump task.
+		bool waiting : 1; // Blocked on the condition variable, rather than running a task.
 		Task *current_task = nullptr;
 		Task *awaited_task = nullptr; // Null if not awaiting the condition variable, or special value (YIELDING).
 		ConditionVariable cond_var;
@@ -129,7 +133,8 @@ private:
 				yield_is_over(false),
 				pre_exited_languages(false),
 				exited_languages(false),
-				has_pump_task(false) {}
+				has_pump_task(false),
+				waiting(false) {}
 	};
 
 	TightLocalVector<ThreadData> threads;
@@ -177,6 +182,8 @@ private:
 	static void _thread_function(void *p_user);
 
 	void _process_task(Task *p_task);
+	void _process_group_elements(Group *p_group, const Callable &p_callable);
+	void _wait_for_group(GroupID p_group, bool p_run_elements);
 
 	void _post_tasks(Task **p_tasks, uint32_t p_count, bool p_high_priority, MutexLock<BinaryMutex> &p_lock, bool p_pump_task);
 	void _notify_threads(const ThreadData *p_current_thread_data, uint32_t p_process_count, uint32_t p_promote_count);
@@ -221,6 +228,7 @@ private:
 
 	void _switch_runlevel(Runlevel p_runlevel);
 	bool _handle_runlevel(ThreadData *p_thread_data, MutexLock<BinaryMutex> &p_lock);
+	bool _has_pending_work() const;
 
 #ifdef THREADS_ENABLED
 	static uint32_t _thread_enter_unlock_allowance_zone(THREADING_NAMESPACE::unique_lock<THREADING_NAMESPACE::mutex> &p_ulock);
@@ -266,6 +274,13 @@ public:
 	uint32_t get_group_processed_element_count(GroupID p_group) const;
 	bool is_group_task_completed(GroupID p_group) const;
 	void wait_for_group_task_completion(GroupID p_group);
+	// Waits like wait_for_group_task_completion(), but the calling thread first runs the elements no other thread has started.
+	// Use it when the caller holds a lock that the workers may be waiting for, since none may be left to run the group.
+	// The elements must not wait for the pool, and must not take a lock that the caller holds. Otherwise this can deadlock.
+	// They can run on any thread, even the main one, and don't get the clean thread state that tasks start with.
+	// The mutexes of the caller's unlock allowance zones are released while they run, so they can't rely on those being held.
+	// Groups added with a Callable are only waited for.
+	void complete_group_task(GroupID p_group);
 
 	_FORCE_INLINE_ int get_thread_count() const {
 #ifdef THREADS_ENABLED
@@ -296,7 +311,8 @@ public:
 #endif
 
 	void init(int p_thread_count = -1, float p_low_priority_task_ratio = 0.3);
-	void exit_languages_threads();
+	// Tasks still running may need the calling thread to answer them. The callback is where it can do that.
+	void exit_languages_threads(void (*p_answer_tasks_func)() = nullptr);
 	void finish();
 	WorkerThreadPool(bool p_singleton = true);
 	~WorkerThreadPool();
