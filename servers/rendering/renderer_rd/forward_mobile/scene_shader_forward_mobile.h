@@ -199,6 +199,11 @@ public:
 		};
 
 		struct PipelineKey {
+			// Resolved before submission. The owning shader already scopes the pipeline hash.
+			RID shader_rid;
+			// Which edit of the shader the RID belongs to. Part of the hash, so a pipeline made from
+			// an older one is never found again.
+			uint32_t shader_generation = 0;
 			RD::VertexFormatID vertex_format_id;
 			RD::FramebufferFormatID framebuffer_format_id;
 			RD::PolygonCullMode cull_mode = RD::POLYGON_CULL_MAX;
@@ -221,6 +226,7 @@ public:
 				h = hash_murmur3_one_32(render_pass, h);
 				h = hash_murmur3_one_32(wireframe, h);
 				h = hash_murmur3_one_32(ubershader, h);
+				h = hash_murmur3_one_32(shader_generation, h);
 				return hash_fmix32(h);
 			}
 		};
@@ -229,9 +235,13 @@ public:
 		PipelineHashMapRD<PipelineKey, ShaderData, void (ShaderData::*)(PipelineKey)> pipeline_hash_map;
 
 		RID version;
+		RID failed_edit_version; // The last version that worked, while the code doesn't compile.
 
 		static const uint32_t VERTEX_INPUT_MASKS_SIZE = SHADER_VERSION_MAX * 2;
 		std::atomic<uint64_t> vertex_input_masks[VERTEX_INPUT_MASKS_SIZE] = {};
+		std::atomic<uint64_t> shader_rids[VERTEX_INPUT_MASKS_SIZE] = {};
+		std::atomic<uint32_t> shader_generation = 0;
+		BinaryMutex shader_rids_mutex; // Only for storing and clearing.
 
 		Vector<ShaderCompiler::GeneratedCode::Texture> texture_uniforms;
 
@@ -314,9 +324,9 @@ public:
 		virtual RenderingServerTypes::ShaderNativeSourceCode get_native_source_code() const;
 		virtual Pair<ShaderRD *, RID> get_native_shader_and_version() const;
 		RD::PolygonCullMode get_cull_mode_from_cull_variant(CullVariant p_cull_variant);
-		void _clear_vertex_input_mask_cache();
+		void _clear_shader_rid_cache();
 		RID get_shader_variant(ShaderVersion p_shader_version, bool p_ubershader) const;
-		uint64_t get_vertex_input_mask(ShaderVersion p_shader_version, bool p_ubershader);
+		uint64_t get_vertex_input_mask(PipelineKey &r_key);
 		bool is_valid(bool p_allow_refresh = true) const;
 
 		SelfList<ShaderData> shader_list_element;
