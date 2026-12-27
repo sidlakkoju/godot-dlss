@@ -216,7 +216,9 @@ void WorkerThreadPool::_thread_function(void *p_user) {
 				if (!thread_data->pool->task_queue.first()) {
 					// There wasn't a task available yet.
 					// Let's wait for the next notification, then recheck.
+					thread_data->waiting = true;
 					thread_data->cond_var.wait(lock);
+					thread_data->waiting = false;
 					continue;
 				}
 
@@ -565,7 +567,9 @@ void WorkerThreadPool::_wait_collaboratively(ThreadData *p_caller_pool_thread, T
 				}
 				relock_unlockables = true;
 
+				p_caller_pool_thread->waiting = true;
 				p_caller_pool_thread->cond_var.wait(lock);
+				p_caller_pool_thread->waiting = false;
 
 				p_caller_pool_thread->awaited_task = nullptr;
 			}
@@ -845,7 +849,21 @@ void WorkerThreadPool::init(int p_thread_count, float p_low_priority_task_ratio)
 	}
 }
 
-void WorkerThreadPool::exit_languages_threads() {
+// Whether any task is queued or running. Tasks waiting for something that hasn't happened yet don't count.
+bool WorkerThreadPool::_has_pending_work() const {
+	if (task_queue.first() || low_priority_task_queue.first()) {
+		return true;
+	}
+	for (const ThreadData &data : threads) {
+		// A signaled thread hasn't woken up yet, but it may have a task to resume.
+		if (!data.waiting || data.signaled) {
+			return true;
+		}
+	}
+	return false;
+}
+
+void WorkerThreadPool::exit_languages_threads(void (*p_answer_tasks_func)()) {
 	if (threads.is_empty()) {
 		return;
 	}
@@ -854,8 +872,15 @@ void WorkerThreadPool::exit_languages_threads() {
 
 	// Wait until all threads are idle.
 	_switch_runlevel(RUNLEVEL_PRE_EXIT_LANGUAGES);
-	while (runlevel_data.pre_exit_languages.num_idle_threads != threads.size()) {
-		control_cond_var.wait(lock);
+	// A thread that has reported being idle may still take another task, or resume one that was waiting,
+	// so also check that there's nothing left to run.
+	while (runlevel_data.pre_exit_languages.num_idle_threads != threads.size() || _has_pending_work()) {
+		lock.temp_unlock();
+		if (p_answer_tasks_func) {
+			p_answer_tasks_func();
+		}
+		OS::get_singleton()->delay_usec(1000);
+		lock.temp_relock();
 	}
 
 	// Wait until all threads have detached from scripting languages.
