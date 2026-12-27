@@ -768,7 +768,8 @@ void ShaderRD::_compile_version_end(Version *p_version, int p_group) {
 		return;
 	}
 	WorkerThreadPool::GroupID group_task = p_version->group_compilation_tasks[p_group];
-	WorkerThreadPool::get_singleton()->wait_for_group_task_completion(group_task);
+	// This thread holds the version's mutex, and every worker may be waiting for it. Don't rely on one being free.
+	WorkerThreadPool::get_singleton()->complete_group_task(group_task);
 	p_version->group_compilation_tasks.write[p_group] = 0;
 
 	bool all_valid = true;

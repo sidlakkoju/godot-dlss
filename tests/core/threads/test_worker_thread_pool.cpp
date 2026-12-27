@@ -35,6 +35,8 @@ TEST_FORCE_LINK(test_worker_thread_pool)
 #include "core/object/callable_mp.h"
 #include "core/object/worker_thread_pool.h"
 #include "core/os/os.h"
+#include "core/os/thread.h"
+#include "tests/test_tools.h"
 
 namespace TestWorkerThreadPool {
 
@@ -228,6 +230,270 @@ TEST_CASE("[WorkerThreadPool] Tasks can ask the exiting thread for something whi
 		memdelete(exiting_pool);
 		exiting_pool = nullptr;
 	}
+}
+
+// A pool whose workers all wait for a mutex that the test holds, like loading threads waiting for a shader that is compiling.
+struct BlockedPool {
+	WorkerThreadPool *pool = nullptr;
+	Mutex mutex;
+	SafeNumeric<int> workers_started;
+	LocalVector<WorkerThreadPool::TaskID> tasks;
+
+	void _block() {
+		workers_started.increment();
+		MutexLock lock(mutex);
+	}
+	static void _block_task(void *p_self) {
+		((BlockedPool *)p_self)->_block();
+	}
+
+	BlockedPool(int p_threads) {
+		pool = memnew(WorkerThreadPool(false));
+		pool->init(p_threads);
+		mutex.lock();
+		for (int i = 0; i < p_threads; i++) {
+			tasks.push_back(pool->add_native_task(_block_task, this, true));
+			// One at a time: adding several tasks at once doesn't always wake as many workers.
+			while (workers_started.get() <= i) {
+				OS::get_singleton()->delay_usec(1);
+			}
+		}
+	}
+	void release() {
+		mutex.unlock();
+		for (WorkerThreadPool::TaskID task : tasks) {
+			pool->wait_for_task_completion(task);
+		}
+		tasks.clear();
+	}
+	// Returns whether every task and group was freed.
+	bool free_pool() {
+		pool->exit_languages_threads();
+		return free_exited_pool();
+	}
+	bool free_exited_pool() {
+		pool->finish();
+		ErrorDetector ed;
+		ERR_PRINT_OFF;
+		memdelete(pool);
+		ERR_PRINT_ON;
+		pool = nullptr;
+		return !ed.has_error;
+	}
+};
+
+struct GroupElements {
+	// Copied into the group. Counts the copies, to check that the group deletes its own exactly once.
+	struct Userdata {
+		static inline SafeNumeric<int> alive;
+		int value = 0;
+		Userdata() { alive.increment(); }
+		Userdata(const Userdata &p_other) :
+				value(p_other.value) { alive.increment(); }
+		Userdata &operator=(const Userdata &p_other) = default;
+		~Userdata() { alive.decrement(); }
+	};
+
+	LocalVector<SafeNumeric<int>> runs;
+	SafeNumeric<int> run_by_waiter;
+	Thread::ID waiter = Thread::UNASSIGNED_ID;
+	SafeNumeric<int> started;
+	int hold_until_started = 0; // Elements on other threads wait until this many have started.
+
+	void run(uint32_t p_index, Userdata p_userdata) {
+		started.increment();
+		if (Thread::get_caller_id() == waiter) {
+			run_by_waiter.increment();
+		} else {
+			while (started.get() < hold_until_started) {
+				OS::get_singleton()->delay_usec(1);
+			}
+		}
+		runs[p_index].add(p_userdata.value);
+	}
+	static void run_native(void *p_self, uint32_t p_index) {
+		Userdata userdata;
+		userdata.value = 1;
+		((GroupElements *)p_self)->run(p_index, userdata);
+	}
+
+	WorkerThreadPool::GroupID add(WorkerThreadPool *p_pool, bool p_native, int p_tasks = -1) {
+		if (p_native) {
+			return p_pool->add_native_group_task(run_native, this, runs.size(), p_tasks, true);
+		}
+		Userdata userdata;
+		userdata.value = 1;
+		return p_pool->add_template_group_task(this, &GroupElements::run, userdata, runs.size(), p_tasks, true);
+	}
+	bool all_run_once() const {
+		for (const SafeNumeric<int> &count : runs) {
+			if (count.get() != 1) {
+				return false;
+			}
+		}
+		return true;
+	}
+
+	GroupElements(int p_count) {
+		runs.resize(p_count);
+		waiter = Thread::get_caller_id();
+	}
+};
+
+TEST_CASE("[WorkerThreadPool] The waiting thread completes a group when no worker is free") {
+	for (int threads = 1; threads <= 4; threads++) {
+		for (int native = 0; native < 2; native++) {
+			for (int count : { 0, 1, 7, 64 }) {
+				BlockedPool blocked(threads);
+				GroupElements elements(count);
+				WorkerThreadPool::GroupID group = elements.add(blocked.pool, native);
+				blocked.pool->complete_group_task(group);
+				CHECK_MESSAGE(elements.all_run_once(), "Every element should have run once.");
+				CHECK_MESSAGE(elements.run_by_waiter.get() == count, "The waiting thread should have run every element.");
+				CHECK_MESSAGE(GroupElements::Userdata::alive.get() == 0, "The group should have deleted its data once.");
+
+				// The group's own tasks only start now.
+				blocked.release();
+				CHECK_MESSAGE(blocked.free_pool(), "The group and its late tasks should have been freed.");
+				CHECK_MESSAGE(elements.all_run_once(), "The late tasks should have run nothing.");
+			}
+		}
+	}
+}
+
+TEST_CASE("[WorkerThreadPool] The waiting thread shares a group with a worker") {
+	WorkerThreadPool *pool = memnew(WorkerThreadPool(false));
+	pool->init(1);
+	for (int native = 0; native < 2; native++) {
+		{
+			// The worker holds one element until the waiting thread has run the rest.
+			GroupElements elements(8);
+			elements.hold_until_started = 8;
+			WorkerThreadPool::GroupID group = elements.add(pool, native);
+			while (elements.started.get() < 1) {
+				OS::get_singleton()->delay_usec(1);
+			}
+			pool->complete_group_task(group);
+			CHECK(elements.all_run_once());
+			CHECK_MESSAGE(elements.run_by_waiter.get() == 7, "The waiting thread should have run what the worker hadn't started.");
+		}
+		{
+			GroupElements elements(8);
+			WorkerThreadPool::GroupID group = elements.add(pool, native);
+			while (!pool->is_group_task_completed(group)) {
+				OS::get_singleton()->delay_usec(1);
+			}
+			pool->complete_group_task(group);
+			CHECK(elements.all_run_once());
+			CHECK_MESSAGE(elements.run_by_waiter.get() == 0, "Nothing should have been left for the waiting thread.");
+		}
+		CHECK(GroupElements::Userdata::alive.get() == 0);
+	}
+	pool->exit_languages_threads();
+	pool->finish();
+	memdelete(pool);
+}
+
+struct GroupWaiter {
+	WorkerThreadPool *pool = nullptr;
+	GroupElements *elements = nullptr;
+	WorkerThreadPool::GroupID group = WorkerThreadPool::INVALID_TASK_ID;
+
+	static void complete(void *p_self) {
+		GroupWaiter *self = (GroupWaiter *)p_self;
+		self->elements->waiter = Thread::get_caller_id();
+		self->pool->complete_group_task(self->group);
+	}
+};
+
+TEST_CASE("[WorkerThreadPool] Two threads complete their own groups when no worker is free") {
+	for (int i = 0; i < 20; i++) {
+		BlockedPool blocked(2);
+		GroupElements elements[2] = { GroupElements(32), GroupElements(32) };
+		GroupWaiter waiters[2];
+		Thread threads[2];
+		for (int j = 0; j < 2; j++) {
+			waiters[j].pool = blocked.pool;
+			waiters[j].elements = &elements[j];
+			waiters[j].group = elements[j].add(blocked.pool, j);
+		}
+		for (int j = 0; j < 2; j++) {
+			threads[j].start(GroupWaiter::complete, &waiters[j]);
+		}
+		for (int j = 0; j < 2; j++) {
+			threads[j].wait_to_finish();
+			CHECK(elements[j].all_run_once());
+			CHECK_MESSAGE(elements[j].run_by_waiter.get() == 32, "Each thread should have run its own group only.");
+		}
+		blocked.release();
+		CHECK(blocked.free_pool());
+	}
+}
+
+static void static_complete_own_group(void *p_pool) {
+	GroupElements elements(16);
+	WorkerThreadPool::GroupID group = elements.add((WorkerThreadPool *)p_pool, false);
+	((WorkerThreadPool *)p_pool)->complete_group_task(group);
+	counter[0].add(elements.all_run_once() && elements.run_by_waiter.get() == 16);
+}
+
+TEST_CASE("[WorkerThreadPool] A pool's only worker completes a group of its own") {
+	counter.clear();
+	counter.resize(1);
+	WorkerThreadPool *pool = memnew(WorkerThreadPool(false));
+	pool->init(1);
+	WorkerThreadPool::TaskID task = pool->add_native_task(static_complete_own_group, pool, true);
+	pool->wait_for_task_completion(task);
+	CHECK(counter[0].get() == 1);
+	pool->exit_languages_threads();
+	pool->finish();
+	memdelete(pool);
+}
+
+static BlockedPool *exiting_blocked_pool = nullptr;
+static int exit_answers = 0;
+
+static void static_release_on_exit() {
+	if (++exit_answers == 5) {
+		exiting_blocked_pool->mutex.unlock();
+	}
+}
+
+TEST_CASE("[WorkerThreadPool] Quit while the tasks of completed groups are still queued") {
+	for (int threads = 1; threads <= 4; threads++) {
+		BlockedPool blocked(threads);
+		for (int i = 0; i < 4; i++) {
+			GroupElements elements(8);
+			blocked.pool->complete_group_task(elements.add(blocked.pool, i % 2));
+			CHECK(elements.all_run_once());
+		}
+		// The workers are still blocked, so the pool starts exiting with all of the groups' tasks queued.
+		exiting_blocked_pool = &blocked;
+		exit_answers = 0;
+		blocked.pool->exit_languages_threads(static_release_on_exit);
+		CHECK(exit_answers >= 5);
+		CHECK_MESSAGE(blocked.free_exited_pool(), "The groups and their tasks should have been freed.");
+		exiting_blocked_pool = nullptr;
+	}
+}
+
+TEST_CASE("[WorkerThreadPool] Complete groups while the workers compete for their elements") {
+	WorkerThreadPool *pool = memnew(WorkerThreadPool(false));
+	pool->init(4);
+	bool all_run_once = true;
+	for (int i = 0; i < 2000; i++) {
+		GroupElements elements(Math::rand() % 12);
+		WorkerThreadPool::GroupID group = elements.add(pool, i % 2, 1 + Math::rand() % 6);
+		pool->complete_group_task(group);
+		all_run_once &= elements.all_run_once();
+	}
+	CHECK(all_run_once);
+	CHECK(GroupElements::Userdata::alive.get() == 0);
+	pool->exit_languages_threads();
+	pool->finish();
+	ErrorDetector ed;
+	memdelete(pool);
+	CHECK_FALSE_MESSAGE(ed.has_error, "Every group and task should have been freed.");
 }
 
 } // namespace TestWorkerThreadPool
