@@ -1252,6 +1252,7 @@ private:
 	String pipeline_cache_file_path;
 	WorkerThreadPool::TaskID pipeline_cache_save_task = WorkerThreadPool::INVALID_TASK_ID;
 	SafeFlag background_pipeline_compilation_stopped;
+	void (*background_pipeline_threads_finish)() = nullptr;
 
 	Vector<uint8_t> _load_pipeline_cache();
 	static void _save_pipeline_cache(void *p_data);
@@ -1318,6 +1319,15 @@ public:
 	// It can't be undone, so it's only for `Main::cleanup()`.
 	void stop_background_pipeline_compilation() { background_pipeline_compilation_stopped.set(); }
 	_FORCE_INLINE_ bool is_background_pipeline_compilation_stopped() const { return background_pipeline_compilation_stopped.is_set(); }
+
+	// Threads outside the worker pool that compile pipelines have to end before `WorkerThreadPool::exit_languages_threads()`.
+	// After it, saving the pipeline cache from another thread waits for the pool to finish, which only happens after rendering has.
+	void set_background_pipeline_threads_finish(void (*p_finish)()) { background_pipeline_threads_finish = p_finish; }
+	void finish_background_pipeline_threads() {
+		if (background_pipeline_threads_finish) {
+			background_pipeline_threads_finish();
+		}
+	}
 
 private:
 	/****************/

@@ -5356,6 +5356,12 @@ void Main::cleanup(bool p_force) {
 
 	ResourceLoader::clear_translation_remaps();
 
+#ifdef RD_ENABLED
+	if (RD::get_singleton()) {
+		RD::get_singleton()->finish_background_pipeline_threads();
+	}
+#endif // RD_ENABLED
+
 	WorkerThreadPool::get_singleton()->exit_languages_threads(_answer_server_requests);
 
 	ScriptServer::finish_languages();

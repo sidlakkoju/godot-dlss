@@ -307,7 +307,8 @@ public:
 			surface_threads_paused = pause;
 			surface_changed.notify_all();
 		}
-		if (!pause && !surface_queue.is_empty() && surface_threads.is_empty()) {
+		if (!pause && !surface_queue.is_empty() && surface_threads.is_empty() && !_is_exiting()) {
+			RD::get_singleton()->set_background_pipeline_threads_finish(&PipelineHashMapRD::finish_surface_pipelines);
 			// One worker for each core, unless the project changed it.
 			const int workers = WorkerThreadPool::get_singleton()->get_thread_count();
 			const int count = MIN(CLAMP(workers / 3, 3, 8), MAX(1, workers - 1));
