@@ -225,7 +225,8 @@ public:
 		};
 
 		void _create_pipeline(PipelineKey p_pipeline_key);
-		PipelineHashMapRD<PipelineKey, ShaderData, void (ShaderData::*)(PipelineKey)> pipeline_hash_map;
+		typedef PipelineHashMapRD<PipelineKey, ShaderData, void (ShaderData::*)(PipelineKey)> PipelineMap;
+		PipelineMap pipeline_hash_map;
 
 		RID version;
 		RID failed_edit_version; // The last version that worked, while the code doesn't compile.
