@@ -53,6 +53,7 @@ namespace {
 // Used by projects that don't set their own.
 constexpr const char *default_project_id = "f7fa4fdf-d519-4436-bb7b-cda55c7df26f";
 std::atomic_bool unavailable{ false };
+std::atomic_bool canceled{ false };
 #ifdef DLSS_FRAME_GENERATION_ENABLED
 std::atomic_bool generation_disabled{ false };
 #endif
@@ -109,6 +110,20 @@ bool prepare_cache(DirAccess *fs, const String &dir, std::wstring &path) {
 #else
 	return fs->is_writable(dir);
 #endif
+}
+
+// NGX compiles one kernel module per call and gives up after the first that fails.
+VKAPI_ATTR VkResult VKAPI_CALL create_module(VkDevice p_device, const VkCuModuleCreateInfoNVX *info, const VkAllocationCallbacks *allocator, VkCuModuleNVX *module) {
+	if (canceled) {
+		return VK_ERROR_INITIALIZATION_FAILED;
+	}
+	static const auto create = reinterpret_cast<PFN_vkCreateCuModuleNVX>(vkGetDeviceProcAddr(p_device, "vkCreateCuModuleNVX"));
+	return create(p_device, info, allocator, module);
+}
+
+VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL get_device_proc(VkDevice p_device, const char *name) {
+	PFN_vkVoidFunction function = vkGetDeviceProcAddr(p_device, name);
+	return function && !strcmp(name, "vkCreateCuModuleNVX") ? reinterpret_cast<PFN_vkVoidFunction>(create_module) : function;
 }
 
 // Keep path storage alive across discovery, initialization and shutdown.
@@ -251,10 +266,46 @@ bool NgxBridge::extensions(VkInstance instance, VkPhysicalDevice physical_device
 	return true;
 }
 
+bool NgxBridge::supported(VkInstance instance, VkPhysicalDevice physical_device) {
+	NVSDK_NGX_FeatureRequirement requirement{};
+	return config().discovery.FeatureInfo &&
+			!NVSDK_NGX_FAILED(NVSDK_NGX_VULKAN_GetFeatureRequirements(instance, physical_device, &config().discovery, &requirement)) &&
+			requirement.FeatureSupported == NVSDK_NGX_FeatureSupportResult_Supported;
+}
+
+void NgxBridge::cancel() {
+	canceled = true;
+}
+
+bool NgxBridge::prepare(uint32_t queue_family, VkExtent2D input, VkExtent2D output) {
+	const VkCommandPoolCreateInfo pool_info = { VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, nullptr, 0, queue_family };
+	if (vkCreateCommandPool(device, &pool_info, nullptr, &creation_pool) != VK_SUCCESS) {
+		creation_pool = VK_NULL_HANDLE;
+		return error("Cannot create a command pool");
+	}
+	const VkCommandBufferAllocateInfo buffer_info = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, creation_pool, VK_COMMAND_BUFFER_LEVEL_SECONDARY, 1 };
+	const VkCommandBufferInheritanceInfo inheritance = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO };
+	const VkCommandBufferBeginInfo begin_info = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, &inheritance };
+	VkCommandBuffer cmd = VK_NULL_HANDLE;
+	if (vkAllocateCommandBuffers(device, &buffer_info, &cmd) != VK_SUCCESS || vkBeginCommandBuffer(cmd, &begin_info) != VK_SUCCESS) {
+		return error("Cannot record the creation");
+	}
+	Image color{}, target{};
+	color.width = input.width;
+	color.height = input.height;
+	target.width = output.width;
+	target.height = output.height;
+	if (!create(cmd, color, target) || vkEndCommandBuffer(cmd) != VK_SUCCESS) {
+		return false;
+	}
+	creation = cmd;
+	return true;
+}
+
 bool NgxBridge::init(VkInstance instance, VkPhysicalDevice physical_device, VkDevice p_device) {
 	const auto &cfg = config();
 	if (!check(NVSDK_NGX_VULKAN_Init_with_ProjectID(cfg.project.ProjectId, cfg.project.EngineType, cfg.project.EngineVersion,
-					   cfg.cache.c_str(), instance, physical_device, p_device, vkGetInstanceProcAddr, vkGetDeviceProcAddr, &cfg.common),
+					   cfg.cache.c_str(), instance, physical_device, p_device, vkGetInstanceProcAddr, get_device_proc, &cfg.common),
 				"Init")) {
 		return false;
 	}
@@ -318,6 +369,19 @@ bool NgxBridge::evaluate(VkCommandBuffer cmd, const Image &color, const Image &d
 			color.width != motion.width || color.height != motion.height || color.width != depth.width || color.height != depth.height) {
 		return error("Invalid render inputs");
 	}
+	bool first = false;
+	if (creation) {
+		// This uploads the network, which NGX shares with features created later. So it has to run even if the size changed since.
+		vkCmdExecuteCommands(cmd, 1, &creation);
+		creation = VK_NULL_HANDLE;
+		first = true;
+		if (input_size.width != color.width || input_size.height != color.height ||
+				output_size.width != output.width || output_size.height != output.height) {
+			// The commands above still use it.
+			unused_feature = feature;
+			feature = nullptr;
+		}
+	}
 	const bool recreate = !feature || input_size.width != color.width || input_size.height != color.height ||
 			output_size.width != output.width || output_size.height != output.height;
 	if (recreate && !create(cmd, color, output)) {
@@ -336,14 +400,14 @@ bool NgxBridge::evaluate(VkCommandBuffer cmd, const Image &color, const Image &d
 	frame.InMVScaleX = float(color.width);
 	frame.InMVScaleY = float(color.height);
 	frame.InRenderSubrectDimensions = { color.width, color.height };
-	frame.InReset = reset || recreate;
+	frame.InReset = reset || recreate || first;
 	frame.InFrameTimeDeltaInMsec = seconds * 1000.0f;
 	frame.InPreExposure = 1.0f;
 	frame.InExposureScale = 1.0f;
 	if (!check(NGX_VULKAN_EVALUATE_DLSS_EXT(cmd, feature, params, &frame), "Evaluate")) {
 		return false;
 	}
-	if (recreate) {
+	if (recreate || first) {
 		print_line(vformat("[DLSS] Super Resolution Quality dispatched %dx%d -> %dx%d",
 				color.width, color.height, output.width, output.height));
 	}
@@ -354,6 +418,15 @@ void NgxBridge::shutdown() {
 	if (feature) {
 		check(NVSDK_NGX_VULKAN_ReleaseFeature(feature), "Release");
 		feature = nullptr;
+	}
+	if (unused_feature) {
+		check(NVSDK_NGX_VULKAN_ReleaseFeature(unused_feature), "Release the unused feature");
+		unused_feature = nullptr;
+	}
+	if (creation_pool) {
+		vkDestroyCommandPool(device, creation_pool, nullptr);
+		creation_pool = VK_NULL_HANDLE;
+		creation = VK_NULL_HANDLE;
 	}
 	if (params) {
 		check(NVSDK_NGX_VULKAN_DestroyParameters(params), "Destroy parameters");

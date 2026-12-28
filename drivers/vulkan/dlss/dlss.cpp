@@ -36,6 +36,7 @@
 #include "frame_generation.h"
 #endif
 
+#include "core/os/thread.h"
 #include "drivers/vulkan/rendering_device_driver_vulkan.h"
 
 #include <atomic>
@@ -52,6 +53,23 @@ struct Dispatch {
 // Driver callbacks are encoded as the RD graph is finalized, before the next frame.
 NgxBridge bridge;
 bool initialized = false;
+
+// The bridge belongs to this thread in the STARTING and PREPARING stages, and to the render thread otherwise.
+// FSR 2 draws until READY.
+enum Stage { STAGE_STARTING,
+	STAGE_WAITING_FOR_SIZE,
+	STAGE_PREPARING,
+	STAGE_READY,
+	STAGE_FAILED };
+std::atomic_int stage{ STAGE_READY };
+Thread thread;
+struct Preparation {
+	VkInstance instance;
+	VkPhysicalDevice physical_device;
+	VkDevice device;
+	uint32_t queue_family;
+	VkExtent2D size, target;
+} preparation;
 constexpr int SR = DLSS::SUPER_RESOLUTION;
 #ifdef DLSS_FRAME_GENERATION_ENABLED
 constexpr int FG = DLSS::FRAME_GENERATION;
@@ -66,6 +84,39 @@ Size2i last_size, last_target;
 RID last_output;
 uint64_t last_frame = 0;
 Dispatch dispatch;
+
+void fail(const char *reason) {
+	supported = 0;
+	stage = STAGE_FAILED;
+	WARN_PRINT(vformat("%s Using stock rendering.", reason));
+}
+
+void run(Thread::Callback p_task) {
+#ifdef THREADS_ENABLED
+	thread.start(p_task, nullptr);
+#else
+	p_task(nullptr);
+#endif
+}
+
+void start_task(void *) {
+	if (bridge.init(preparation.instance, preparation.physical_device, preparation.device)) {
+		stage = STAGE_WAITING_FOR_SIZE;
+	} else {
+		fail("DLSS initialization failed.");
+	}
+}
+
+void prepare_task(void *) {
+	if (bridge.prepare(preparation.queue_family, preparation.size, preparation.target)) {
+		stage = STAGE_READY;
+	} else {
+		// Frame Generation can still work.
+		supported &= ~SR;
+		stage = STAGE_READY;
+		WARN_PRINT("DLSS creation failed. Using FSR 2.");
+	}
+}
 
 NgxBridge::Image image(RD *rd, RID rid, Size2i size) {
 	return {
@@ -122,24 +173,37 @@ bool DLSS::initialize() {
 	if (initialized) {
 		return true;
 	}
-	initialized = bridge.init(reinterpret_cast<VkInstance>(rd->get_driver_resource(RD::DRIVER_RESOURCE_TOPMOST_OBJECT)),
-			reinterpret_cast<VkPhysicalDevice>(rd->get_driver_resource(RD::DRIVER_RESOURCE_PHYSICAL_DEVICE)),
-			reinterpret_cast<VkDevice>(rd->get_driver_resource(RD::DRIVER_RESOURCE_LOGICAL_DEVICE)));
-	if (!initialized) {
-		WARN_PRINT("DLSS initialization failed. Using stock rendering.");
-		return false;
-	}
+	preparation.instance = reinterpret_cast<VkInstance>(rd->get_driver_resource(RD::DRIVER_RESOURCE_TOPMOST_OBJECT));
+	preparation.physical_device = reinterpret_cast<VkPhysicalDevice>(rd->get_driver_resource(RD::DRIVER_RESOURCE_PHYSICAL_DEVICE));
+	preparation.device = reinterpret_cast<VkDevice>(rd->get_driver_resource(RD::DRIVER_RESOURCE_LOGICAL_DEVICE));
+	preparation.queue_family = uint32_t(rd->get_driver_resource(RD::DRIVER_RESOURCE_QUEUE_FAMILY));
 	supported = SR;
 #ifdef DLSS_FRAME_GENERATION_ENABLED
 	// Only on request. It adds latency and is experimental.
 	supported |= FG;
 #endif
+	if (NgxBridge::supported(preparation.instance, preparation.physical_device)) {
+		initialized = true;
+		stage = STAGE_STARTING;
+		run(start_task);
+	} else {
+		// The answer decides which anti-aliasing the project starts with, so wait for it.
+		initialized = bridge.init(preparation.instance, preparation.physical_device, preparation.device);
+		if (!initialized) {
+			fail("DLSS initialization failed.");
+			return false;
+		}
+		stage = STAGE_WAITING_FOR_SIZE;
+	}
 	set_mode(SR);
 	return true;
 }
 
 void DLSS::begin_frame() {
-	mode = wanted.load() & available();
+	const int current = stage;
+	const int allowed = wanted.load() & available();
+	// Frame Generation alone needs no preparation. It mustn't overlap with one either.
+	mode = current == STAGE_READY || (current == STAGE_WAITING_FOR_SIZE && !(allowed & SR)) ? allowed : 0;
 	resolved = false;
 #ifdef DLSS_FRAME_GENERATION_ENABLED
 	// A dropped present or a switch to native TAA must never reuse a mid-frame.
@@ -169,6 +233,15 @@ void DLSS::upscale(RendererRD::FSR2Effect *p_fsr2, RendererRD::FSR2Effect::Param
 	RD *rd = RD::get_singleton();
 	const Size2i size = p_params.internal_size;
 	const Size2i rounding = (size * 3 - p_target * 2).abs();
+	if (stage == STAGE_WAITING_FOR_SIZE && !mode && (wanted.load() & available() & SR) && rounding.x <= 3 && rounding.y <= 3) {
+		if (thread.is_started()) {
+			thread.wait_to_finish();
+		}
+		preparation.size = { uint32_t(size.x), uint32_t(size.y) };
+		preparation.target = { uint32_t(p_target.x), uint32_t(p_target.y) };
+		stage = STAGE_PREPARING;
+		run(prepare_task);
+	}
 	const bool consecutive = last_output == p_params.output && last_frame + 1 == p_frame;
 	if (!mode || (last_output.is_valid() && last_frame == p_frame) || rounding.x > 3 || rounding.y > 3) {
 		p_params.reset_accumulation = consecutive && (last_mode & SR);
@@ -227,6 +300,10 @@ void DLSS::upscale(RendererRD::FSR2Effect *p_fsr2, RendererRD::FSR2Effect::Param
 
 void DLSS::shutdown() {
 	if (initialized) {
+		if (thread.is_started()) {
+			NgxBridge::cancel();
+			thread.wait_to_finish();
+		}
 #ifdef DLSS_FRAME_GENERATION_ENABLED
 		FrameGeneration::shutdown();
 #endif
