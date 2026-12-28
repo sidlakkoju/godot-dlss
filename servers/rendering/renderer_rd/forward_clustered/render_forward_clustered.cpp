@@ -308,6 +308,7 @@ bool RenderForwardClustered::free(RID p_rid) {
 
 void RenderForwardClustered::update() {
 	RendererSceneRenderRD::update();
+	SceneShaderForwardClustered::ShaderData::PipelineMap::update_surface_pipelines();
 	_update_global_pipeline_data_requirements_from_project();
 	_update_global_pipeline_data_requirements_from_light_storage();
 }
@@ -321,10 +322,12 @@ void RenderForwardClustered::_render_list_template(RenderingDevice::DrawListID p
 	RD::DrawListID draw_list = p_draw_list;
 	RD::FramebufferFormatID framebuffer_format = p_framebuffer_Format;
 
-	//global scope bindings
-	RD::get_singleton()->draw_list_bind_uniform_set(draw_list, render_base_uniform_set, SCENE_UNIFORM_SET);
-	RD::get_singleton()->draw_list_bind_uniform_set(draw_list, p_params->render_pass_uniform_set, RENDER_PASS_UNIFORM_SET);
-	RD::get_singleton()->draw_list_bind_uniform_set(draw_list, scene_shader.default_vec4_xform_uniform_set, TRANSFORMS_UNIFORM_SET);
+	if (!p_params->request_pipelines) {
+		//global scope bindings
+		RD::get_singleton()->draw_list_bind_uniform_set(draw_list, render_base_uniform_set, SCENE_UNIFORM_SET);
+		RD::get_singleton()->draw_list_bind_uniform_set(draw_list, p_params->render_pass_uniform_set, RENDER_PASS_UNIFORM_SET);
+		RD::get_singleton()->draw_list_bind_uniform_set(draw_list, scene_shader.default_vec4_xform_uniform_set, TRANSFORMS_UNIFORM_SET);
+	}
 
 	RID prev_material_uniform_set;
 
@@ -350,6 +353,7 @@ void RenderForwardClustered::_render_list_template(RenderingDevice::DrawListID p
 	}
 
 	bool should_request_redraw = false;
+	const bool pipelines_pending = p_params->request_pipelines || SceneShaderForwardClustered::ShaderData::PipelineMap::has_pending_surface_pipelines();
 
 	for (uint32_t i = p_from_element; i < p_to_element; i++) {
 		const GeometryInstanceSurfaceDataCache *surf = p_params->elements[i];
@@ -510,6 +514,39 @@ void RenderForwardClustered::_render_list_template(RenderingDevice::DrawListID p
 		RID pipeline_rd;
 		const uint32_t ubershader_iterations = 2;
 		bool pipeline_valid = false;
+		bool wait_for_specialization = false;
+
+		if (pipelines_pending) {
+			// This surface's ubershader may still be behind the rest of the scene in the background queue.
+			// Its specialized pipeline is much faster to compile, so draw with that one instead.
+			SceneShaderForwardClustered::ShaderData::PipelineKey pending_key = pipeline_key;
+			const bool pending_motion_vectors = pipeline_key.color_pass_flags & SceneShaderForwardClustered::PIPELINE_COLOR_PASS_FLAG_MOTION_VECTORS;
+			const bool pending_instanced = surf->owner->mesh_instance.is_valid();
+			pending_key.ubershader = 1;
+			pending_key.shader_specialization = {};
+			pending_key.cull_mode = RD::POLYGON_CULL_DISABLED;
+			uint64_t pending_mask = shader->get_vertex_input_mask(pending_key);
+			if (pending_key.shader_rid.is_valid()) {
+				pending_key.vertex_format_id = mesh_storage->mesh_surface_get_vertex_format(mesh_surface, pending_mask, pending_instanced, pending_motion_vectors, emulate_point_size);
+				wait_for_specialization = !shader->pipeline_hash_map.is_compiled(pending_key.hash());
+			}
+
+			if (p_params->request_pipelines) {
+				if (wait_for_specialization) {
+					pending_key.ubershader = 0;
+					pending_key.shader_specialization = pipeline_specialization;
+					pending_key.cull_mode = cull_mode;
+					pending_mask = shader->get_vertex_input_mask(pending_key);
+					if (pending_key.shader_rid.is_valid()) {
+						pending_key.vertex_format_id = mesh_storage->mesh_surface_get_vertex_format(mesh_surface, pending_mask, pending_instanced, pending_motion_vectors, emulate_point_size);
+						shader->pipeline_hash_map.compile_pipeline(pending_key, pending_key.hash(), RSE::PIPELINE_SOURCE_SPECIALIZATION, true);
+					}
+				}
+				i += element_info.repeat - 1;
+				continue;
+			}
+		}
+
 		while (pipeline_key.ubershader < ubershader_iterations) {
 			// Skeleton and blend shape.
 			RD::VertexFormatID vertex_format = -1;
@@ -539,7 +576,7 @@ void RenderForwardClustered::_render_list_template(RenderingDevice::DrawListID p
 
 			if (shader != prev_shader || pipeline_hash != prev_pipeline_hash) {
 				RSE::PipelineSource pipeline_source = pipeline_key.ubershader ? RSE::PIPELINE_SOURCE_DRAW : RSE::PIPELINE_SOURCE_SPECIALIZATION;
-				pipeline_rd = shader->pipeline_hash_map.get_pipeline(pipeline_key, pipeline_hash, pipeline_key.ubershader, pipeline_source);
+				pipeline_rd = shader->pipeline_hash_map.get_pipeline(pipeline_key, pipeline_hash, pipeline_key.ubershader || wait_for_specialization, pipeline_source);
 
 				if (pipeline_rd.is_valid()) {
 					pipeline_valid = true;
@@ -643,6 +680,13 @@ void RenderForwardClustered::_render_list_template(RenderingDevice::DrawListID p
 }
 
 void RenderForwardClustered::_render_list(RenderingDevice::DrawListID p_draw_list, RenderingDevice::FramebufferFormatID p_framebuffer_Format, RenderListParameters *p_params, uint32_t p_from_element, uint32_t p_to_element) {
+	if (!p_params->request_pipelines && SceneShaderForwardClustered::ShaderData::PipelineMap::has_pending_surface_pipelines()) {
+		// Request every pipeline this list is missing before drawing waits for the first one, so they compile in parallel.
+		p_params->request_pipelines = true;
+		_render_list(p_draw_list, p_framebuffer_Format, p_params, p_from_element, p_to_element);
+		p_params->request_pipelines = false;
+	}
+
 	//use template for faster performance (pass mode comparisons are inlined)
 
 	switch (p_params->pass_mode) {
@@ -1108,6 +1152,8 @@ void RenderForwardClustered::_fill_render_list(RenderListType p_render_list, con
 			}
 		}
 		inst->flags_cache = flags;
+
+		inst->drawn = true;
 
 		GeometryInstanceSurfaceDataCache *surf = inst->surface_caches;
 
@@ -4825,7 +4871,7 @@ void RenderForwardClustered::_mesh_compile_pipeline_for_surface(SceneShaderForwa
 	bool emulate_point_size = p_shader->uses_point_size && scene_shader.emulate_point_size;
 	r_pipeline_key.vertex_format_id = mesh_storage->mesh_surface_get_vertex_format(p_mesh_surface, input_mask, p_instanced_surface, pipeline_motion_vectors, emulate_point_size);
 
-	p_shader->pipeline_hash_map.compile_pipeline(r_pipeline_key, r_pipeline_key.hash(), p_source, p_ubershader);
+	p_shader->pipeline_hash_map.compile_pipeline(r_pipeline_key, r_pipeline_key.hash(), p_source, p_ubershader, p_source == RSE::PIPELINE_SOURCE_SURFACE);
 
 	if (r_pipeline_pairs != nullptr) {
 		r_pipeline_pairs->push_back({ p_shader, r_pipeline_key });
@@ -5078,12 +5124,20 @@ RenderGeometryInstance *RenderForwardClustered::geometry_instance_create(RID p_b
 
 void RenderForwardClustered::GeometryInstanceForwardClustered::set_transform(const Transform3D &p_transform, const AABB &p_aabb, const AABB &p_transformed_aabb) {
 	uint64_t frame = RSG::rasterizer->get_frame_number();
-	if (frame != prev_transform_change_frame) {
+	if (!drawn) {
+		// It appears here, it didn't move here from the origin. This also saves compiling the motion pass's pipelines for still objects.
+		prev_transform = p_transform;
+		prev_transform_change_frame = frame;
+		transform_status = TransformStatus::NONE;
+	} else if (frame != prev_transform_change_frame) {
 		prev_transform = transform;
 		prev_transform_change_frame = frame;
 		transform_status = TransformStatus::MOVED;
 	} else if (unlikely(transform_status == TransformStatus::TELEPORTED)) {
 		prev_transform = transform;
+	} else if (transform != p_transform) {
+		// It can also move between its first draw and the next frame.
+		transform_status = TransformStatus::MOVED;
 	}
 
 	RenderGeometryInstanceBase::set_transform(p_transform, p_aabb, p_transformed_aabb);
@@ -5143,6 +5197,11 @@ void RenderForwardClustered::mesh_generate_pipelines(RID p_mesh, bool p_backgrou
 	RendererRD::MeshStorage *mesh_storage = RendererRD::MeshStorage::get_singleton();
 	RID shadow_mesh = mesh_storage->mesh_get_shadow_mesh(p_mesh);
 	uint32_t surface_count = 0;
+	if (global_pipeline_data_compiled.key == 0) {
+		// No 3D scene has been drawn yet, so the passes in use aren't known. Loading would wait for pipelines the scene may never need.
+		return;
+	}
+
 	const RID *materials = mesh_storage->mesh_get_surface_count_and_materials(p_mesh, surface_count);
 	Vector<ShaderPipelinePair> pipeline_pairs;
 	// Leave a changed shader for the render thread when a loading thread gets here first.
@@ -5429,6 +5488,8 @@ RenderForwardClustered::RenderForwardClustered() {
 }
 
 RenderForwardClustered::~RenderForwardClustered() {
+	SceneShaderForwardClustered::ShaderData::PipelineMap::finish_surface_pipelines();
+
 	if (ss_effects != nullptr) {
 		memdelete(ss_effects);
 		ss_effects = nullptr;

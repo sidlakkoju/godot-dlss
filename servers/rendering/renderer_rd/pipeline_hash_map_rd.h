@@ -33,6 +33,7 @@
 #include "core/object/worker_thread_pool.h"
 #include "core/os/condition_variable.h"
 #include "core/os/mutex.h"
+#include "core/os/thread.h"
 #include "core/templates/hash_map.h"
 #include "core/templates/hash_set.h"
 #include "core/templates/local_vector.h"
@@ -85,11 +86,22 @@ private:
 		Key key;
 		uint32_t key_hash = 0;
 		uint32_t epoch = 0;
+		bool surface = false;
 	};
 
 	TaskState *task_state = nullptr;
 
 	inline static thread_local uint32_t running_task_epoch = 0;
+	inline static SafeNumeric<uint32_t> pending_surface_pipelines;
+	// Pipelines requested ahead of time for surfaces. They get their own threads, as there can be hundreds and each
+	// can take most of a second. In the worker pool they would hold up loading and the tasks of every frame.
+	inline static BinaryMutex surface_mutex;
+	inline static ConditionVariable surface_changed;
+	inline static LocalVector<TaskData *> surface_queue;
+	inline static LocalVector<Thread *> surface_threads;
+	inline static bool surface_threads_exit = false;
+	inline static bool surface_threads_paused = false;
+	inline static SafeFlag frame_waited; // This frame had to wait for a pipeline.
 
 	static void _compile_task(void *p_userdata) {
 		TaskData *data = static_cast<TaskData *>(p_userdata);
@@ -126,8 +138,30 @@ private:
 			}
 		}
 
+		if (data->surface) {
+			pending_surface_pipelines.decrement();
+		}
+
 		_unreference_task_state(state);
 		memdelete(data);
+	}
+
+	static void _surface_thread(void *) {
+		while (true) {
+			TaskData *data = nullptr;
+			{
+				MutexLock lock(surface_mutex);
+				while (!surface_threads_exit && (surface_threads_paused || surface_queue.is_empty())) {
+					surface_changed.wait(lock);
+				}
+				if (surface_threads_exit) {
+					return;
+				}
+				data = surface_queue[0];
+				surface_queue.remove_at(0);
+			}
+			_compile_task(data);
+		}
 	}
 
 	static bool _is_exiting() {
@@ -181,7 +215,8 @@ public:
 	}
 
 	// Start compilation of a pipeline ahead of time in the background. Returns true if the compilation was started, false if it wasn't required. Source is only used for collecting statistics.
-	void compile_pipeline(const Key &p_key, uint32_t p_key_hash, RSE::PipelineSource p_source, bool p_high_priority) {
+	// Renderers that use the surface queue must call update_surface_pipelines() every frame, and must not wait for a pipeline that is in it.
+	void compile_pipeline(const Key &p_key, uint32_t p_key_hash, RSE::PipelineSource p_source, bool p_high_priority, bool p_surface_queue = false) {
 		DEV_ASSERT((creation_object != nullptr) && (creation_function != nullptr) && "Creation object and function was not set before attempting to compile a pipeline.");
 
 		if (unlikely(_is_exiting())) {
@@ -232,6 +267,12 @@ public:
 		data->creation_function = creation_function;
 		data->key = p_key;
 		data->key_hash = p_key_hash;
+#ifdef THREADS_ENABLED
+		data->surface = p_surface_queue;
+#endif
+		if (data->surface) {
+			pending_surface_pipelines.increment();
+		}
 		{
 			MutexLock lock(task_state->mutex);
 			data->epoch = task_state->epoch;
@@ -239,8 +280,72 @@ public:
 		}
 		task_state->refcount.ref();
 
+		if (data->surface) {
+			MutexLock lock(surface_mutex);
+			surface_queue.push_back(data);
+			surface_changed.notify_one();
+			return;
+		}
+
 		WorkerThreadPool::TaskID task_id = WorkerThreadPool::get_singleton()->add_native_task(&PipelineHashMapRD::_compile_task, data, p_high_priority, "PipelineCompilation");
 		compilation_tasks.insert(p_key_hash, task_id);
+	}
+
+	// Whether any pipeline requested ahead of time for a surface is still queued or being compiled.
+	static bool has_pending_surface_pipelines() {
+		return pending_surface_pipelines.get() > 0;
+	}
+
+	// Call once per frame. Compiles the pipelines requested ahead of time for surfaces in the background, unless the
+	// last frame waited for pipelines. The next one probably will too, and it needs every core for its own.
+	static void update_surface_pipelines() {
+		const bool pause = frame_waited.is_set();
+		frame_waited.clear();
+
+		MutexLock lock(surface_mutex);
+		if (pause != surface_threads_paused) {
+			surface_threads_paused = pause;
+			surface_changed.notify_all();
+		}
+		if (!pause && !surface_queue.is_empty() && surface_threads.is_empty()) {
+			// One worker for each core, unless the project changed it.
+			const int workers = WorkerThreadPool::get_singleton()->get_thread_count();
+			const int count = MIN(CLAMP(workers / 3, 3, 8), MAX(1, workers - 1));
+			Thread::Settings settings;
+			settings.priority = Thread::PRIORITY_LOW;
+			for (int i = 0; i < count; i++) {
+				Thread *thread = memnew(Thread);
+				thread->start(&PipelineHashMapRD::_surface_thread, nullptr, settings);
+				surface_threads.push_back(thread);
+			}
+		}
+	}
+
+	// Finishes the pipelines being compiled and drops the others.
+	static void finish_surface_pipelines() {
+		{
+			MutexLock lock(surface_mutex);
+			surface_threads_exit = true;
+			surface_changed.notify_all();
+		}
+		for (Thread *thread : surface_threads) {
+			thread->wait_to_finish();
+			memdelete(thread);
+		}
+		surface_threads.reset();
+
+		for (TaskData *data : surface_queue) {
+			pending_surface_pipelines.decrement();
+			_unreference_task_state(data->state);
+			memdelete(data);
+		}
+		surface_queue.reset();
+		surface_threads_exit = false;
+	}
+
+	// Whether the pipeline can be used without waiting. Only for the thread that calls get_pipeline().
+	bool is_compiled(uint32_t p_key_hash) {
+		return hash_map.has(p_key_hash) || (_add_new_pipelines_to_map() && hash_map.has(p_key_hash));
 	}
 
 	void wait_for_pipeline(uint32_t p_key_hash) {
@@ -282,6 +387,7 @@ public:
 			compile_pipeline(p_key, p_key_hash, p_source, p_wait_for_compilation);
 
 			if (p_wait_for_compilation) {
+				frame_waited.set();
 				wait_for_pipeline(p_key_hash);
 				const bool unfinished = _is_unfinished(p_key_hash); // Before collecting the results, or it could finish in between.
 				_add_new_pipelines_to_map();
