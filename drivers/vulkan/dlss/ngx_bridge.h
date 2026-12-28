@@ -62,7 +62,15 @@ public:
 	// device creation with both handles. Copy the SDK-owned names immediately.
 	static bool extensions(VkInstance instance, VkPhysicalDevice physical_device,
 			uint32_t &count, const VkExtensionProperties *&properties, bool generation = false);
+	// Whether this GPU, driver and OS can run Super Resolution. Quick, and compiles nothing.
+	static bool supported(VkInstance instance, VkPhysicalDevice physical_device);
+	// NVIDIA's driver compiles the DLSS kernels in init() and in the first creation, which takes seconds until
+	// its disk cache has them. Both can run on another thread as long as nothing else uses the bridge meanwhile.
 	bool init(VkInstance instance, VkPhysicalDevice physical_device, VkDevice device);
+	// Creates the feature. Its commands run with the first evaluate().
+	bool prepare(uint32_t queue_family, VkExtent2D input, VkExtent2D output);
+	// Makes init() and prepare() fail soon if they are running on another thread.
+	static void cancel();
 
 	// Render thread only, outside a render pass. Inputs are SHADER_READ_ONLY_OPTIMAL
 	// and output is GENERAL. Caller waits on the graphics queue before resize.
@@ -76,6 +84,9 @@ private:
 	NVSDK_NGX_Parameter *caps = nullptr;
 	NVSDK_NGX_Parameter *params = nullptr;
 	NVSDK_NGX_Handle *feature = nullptr;
+	NVSDK_NGX_Handle *unused_feature = nullptr; // Prepared for a size that changed before its first use.
+	VkCommandPool creation_pool = VK_NULL_HANDLE;
+	VkCommandBuffer creation = VK_NULL_HANDLE; // Recorded by prepare(), until it runs.
 	VkExtent2D input_size{}, output_size{};
 
 	bool create(VkCommandBuffer cmd, const Image &color, const Image &output);
