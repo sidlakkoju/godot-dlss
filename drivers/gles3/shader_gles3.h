@@ -36,6 +36,8 @@
 #include "core/templates/hash_map.h"
 #include "core/templates/local_vector.h"
 #include "core/templates/rid_owner.h"
+#include "servers/rendering/renderer_compositor.h"
+#include "servers/rendering/rendering_server_globals.h"
 #include "servers/rendering/rendering_server_types.h"
 
 #include <platform_gl.h>
@@ -95,6 +97,8 @@ private:
 			LocalVector<GLint> texture_uniform_locations;
 			bool build_queued = false;
 			bool ok = false;
+			// Submitted to the driver, but not checked yet. See begin_deferred_compilation().
+			bool pending = false;
 			Specialization() {
 				id = 0;
 				vert_id = 0;
@@ -106,7 +110,27 @@ private:
 	};
 
 	void _get_uniform_locations(Version::Specialization &spec, Version *p_version);
+	void _set_feedback_varyings(GLuint p_program, uint64_t p_specialization);
 	void _compile_specialization(Version::Specialization &spec, uint32_t p_variant, Version *p_version, uint64_t p_specialization);
+
+	struct PendingSpecialization {
+		ShaderGLES3 *shader = nullptr;
+		RID version;
+		uint32_t variant = 0;
+		uint64_t specialization = 0;
+		uint64_t submit_frame = 0;
+	};
+
+	// More would only queue up in the driver, and take memory while they do.
+	static constexpr uint32_t MAX_PENDING_SPECIALIZATIONS = 32;
+	static LocalVector<PendingSpecialization> pending_specializations;
+	static bool defer_compilation;
+	static uint32_t deferred_draw_count;
+	static uint64_t last_deferred_usec;
+	bool can_defer_compilation = false;
+
+	void _submit_specialization(Version::Specialization &spec, uint32_t p_variant, Version *p_version, uint64_t p_specialization);
+	void _finish_specialization(Version::Specialization &spec, uint32_t p_variant, Version *p_version, uint64_t p_specialization);
 
 	void _clear_version(Version *p_version);
 	void _initialize_version(Version *p_version);
@@ -198,6 +222,16 @@ protected:
 				// Queue load this specialization and use defaults in the meantime (TODO)
 
 				spec = version->variants[p_variant].getptr(specialization_default_mask);
+			} else if (defer_compilation && can_defer_compilation) {
+				// Let the driver compile it while others are submitted, and skip this draw.
+				if (pending_specializations.size() < MAX_PENDING_SPECIALIZATIONS) {
+					Version::Specialization s;
+					_submit_specialization(s, p_variant, version, p_specialization);
+					version->variants[p_variant].insert(p_specialization, s);
+					pending_specializations.push_back({ this, p_version, uint32_t(p_variant), p_specialization, RSG::rasterizer->get_frame_number() });
+				}
+				deferred_draw_count++;
+				return false;
 			} else {
 				// Compile on the spot
 				Version::Specialization s;
@@ -208,6 +242,12 @@ protected:
 					_save_to_cache(version);
 				}
 			}
+		} else if (spec->pending) {
+			if (defer_compilation) {
+				deferred_draw_count++;
+				return false;
+			}
+			_finish_specialization(*spec, p_variant, version, p_specialization);
 		} else if (spec->build_queued) {
 			// Still queued, wait
 			spec = version->variants[p_variant].getptr(specialization_default_mask);
@@ -244,6 +284,13 @@ public:
 	bool version_is_valid(RID p_version);
 
 	bool version_free(RID p_version);
+
+	// In between, a scene shader that is missing is handed to the driver without waiting for it, and binding it fails
+	// until it's ready, so that the driver can compile several at a time. The caller must skip what it was about to draw.
+	static void begin_deferred_compilation();
+	static void end_deferred_compilation() { defer_compilation = false; }
+	static bool is_deferring_compilation() { return defer_compilation; }
+	static uint32_t get_deferred_draw_count() { return deferred_draw_count; }
 
 	static void set_shader_cache_dir(const String &p_dir);
 	static void set_shader_cache_save_compressed(bool p_enable);

@@ -34,6 +34,7 @@
 
 #include "core/io/compression.h"
 #include "core/io/dir_access.h"
+#include "core/os/os.h"
 #include "core/string/string_builder.h"
 #include "drivers/gles3/rasterizer_util_gles3.h"
 #include "drivers/gles3/storage/config.h"
@@ -113,6 +114,10 @@ CharString ShaderGLES3::_decompress_code(const uint8_t *p_compressed, int p_comp
 
 void ShaderGLES3::_setup(const char *p_vertex_code, const char *p_fragment_code, const char *p_name, int p_uniform_count, const char **p_uniform_names, int p_ubo_count, const UBOPair *p_ubos, int p_feedback_count, const Feedback *p_feedback, int p_texture_count, const TexUnitPair *p_tex_units, int p_specialization_count, const Specialization *p_specializations, int p_variant_count, const char **p_variants) {
 	name = p_name;
+#ifdef WEB_ENABLED
+	// Only scene shaders are drawn by code that can leave a surface out.
+	can_defer_compilation = name == "SceneShaderGLES3";
+#endif
 
 	if (p_vertex_code) {
 		_add_stage(p_vertex_code, STAGE_TYPE_VERTEX);
@@ -317,6 +322,22 @@ void ShaderGLES3::_get_uniform_locations(Version::Specialization &spec, Version 
 	glUseProgram(0);
 }
 
+void ShaderGLES3::_set_feedback_varyings(GLuint p_program, uint64_t p_specialization) {
+	if (feedback_count) {
+		Vector<const char *> feedback;
+		for (int i = 0; i < feedback_count; i++) {
+			if (feedbacks[i].specialization == 0 || (feedbacks[i].specialization & p_specialization)) {
+				// Specialization for this feedback is enabled
+				feedback.push_back(feedbacks[i].name);
+			}
+		}
+
+		if (feedback.size()) {
+			glTransformFeedbackVaryings(p_program, feedback.size(), feedback.ptr(), GL_INTERLEAVED_ATTRIBS);
+		}
+	}
+}
+
 void ShaderGLES3::_compile_specialization(Version::Specialization &spec, uint32_t p_variant, Version *p_version, uint64_t p_specialization) {
 	spec.id = glCreateProgram();
 	spec.ok = false;
@@ -423,19 +444,7 @@ void ShaderGLES3::_compile_specialization(Version::Specialization &spec, uint32_
 
 	// If feedback exists, set it up.
 
-	if (feedback_count) {
-		Vector<const char *> feedback;
-		for (int i = 0; i < feedback_count; i++) {
-			if (feedbacks[i].specialization == 0 || (feedbacks[i].specialization & p_specialization)) {
-				// Specialization for this feedback is enabled
-				feedback.push_back(feedbacks[i].name);
-			}
-		}
-
-		if (feedback.size()) {
-			glTransformFeedbackVaryings(spec.id, feedback.size(), feedback.ptr(), GL_INTERLEAVED_ATTRIBS);
-		}
-	}
+	_set_feedback_varyings(spec.id, p_specialization);
 
 	glLinkProgram(spec.id);
 
@@ -480,6 +489,92 @@ void ShaderGLES3::_compile_specialization(Version::Specialization &spec, uint32_
 	_get_uniform_locations(spec, p_version);
 
 	spec.ok = true;
+}
+
+void ShaderGLES3::_submit_specialization(Version::Specialization &spec, uint32_t p_variant, Version *p_version, uint64_t p_specialization) {
+	spec.id = glCreateProgram();
+	spec.ok = false;
+
+	// Asking for any result here would wait for the driver.
+	const GLenum types[STAGE_TYPE_MAX] = { GL_VERTEX_SHADER, GL_FRAGMENT_SHADER };
+	GLuint ids[STAGE_TYPE_MAX];
+	for (int i = 0; i < STAGE_TYPE_MAX; i++) {
+		StringBuilder builder;
+		_build_variant_code(builder, p_variant, p_version, StageType(i), p_specialization);
+
+		ids[i] = glCreateShader(types[i]);
+		CharString cs = builder.as_string().utf8();
+		const char *cstr = cs.ptr();
+		GLint cstr_len = cs.length();
+		glShaderSource(ids[i], 1, &cstr, &cstr_len);
+		glCompileShader(ids[i]);
+	}
+	spec.vert_id = ids[STAGE_TYPE_VERTEX];
+	spec.frag_id = ids[STAGE_TYPE_FRAGMENT];
+
+	glAttachShader(spec.id, spec.frag_id);
+	glAttachShader(spec.id, spec.vert_id);
+	_set_feedback_varyings(spec.id, p_specialization);
+	glLinkProgram(spec.id);
+
+	spec.pending = true;
+}
+
+void ShaderGLES3::begin_deferred_compilation() {
+	defer_compilation = true;
+	deferred_draw_count = 0;
+
+	// Set up what the driver has finished. That costs time too, so spread it over frames, but where a frame is slow to draw,
+	// spend as long on this, or most of the time would go to drawing incomplete pictures.
+	const uint64_t frame = RSG::rasterizer->get_frame_number();
+	const uint64_t start = OS::get_singleton()->get_ticks_usec();
+	const uint64_t budget = CLAMP((start - last_deferred_usec) / 2, uint64_t(8000), uint64_t(100000));
+	last_deferred_usec = start;
+	uint32_t kept = 0;
+	for (uint32_t i = 0; i < pending_specializations.size(); i++) {
+		const PendingSpecialization pending = pending_specializations[i];
+		Version *version = pending.shader->version_owner.get_or_null(pending.version);
+		Version::Specialization *spec = version && !version->variants.is_empty() ? version->variants[pending.variant].getptr(pending.specialization) : nullptr;
+		if (!spec || !spec->pending) {
+			continue; // Freed, or needed at once in the meantime.
+		}
+
+		bool ready = OS::get_singleton()->get_ticks_usec() - start < budget;
+		if (ready) {
+			if (GLES3::Config::get_singleton()->parallel_shader_compile_supported) {
+				GLint complete = GL_FALSE;
+				glGetProgramiv(spec->id, 0x91B1 /* GL_COMPLETION_STATUS_KHR */, &complete);
+				ready = complete != GL_FALSE;
+			} else {
+				// The driver can't tell, so give it a frame and then wait.
+				ready = frame > pending.submit_frame;
+			}
+		}
+
+		if (ready) {
+			pending.shader->_finish_specialization(*spec, pending.variant, version, pending.specialization);
+		} else {
+			pending_specializations[kept++] = pending;
+		}
+	}
+	pending_specializations.resize(kept);
+}
+
+void ShaderGLES3::_finish_specialization(Version::Specialization &spec, uint32_t p_variant, Version *p_version, uint64_t p_specialization) {
+	spec.pending = false;
+
+	GLint status = GL_FALSE;
+	glGetProgramiv(spec.id, GL_LINK_STATUS, &status);
+	if (status == GL_FALSE) {
+		// Compile it again step by step, which reports what is wrong.
+		glDeleteShader(spec.vert_id);
+		glDeleteShader(spec.frag_id);
+		glDeleteProgram(spec.id);
+		_compile_specialization(spec, p_variant, p_version, p_specialization);
+	} else {
+		_get_uniform_locations(spec, p_version);
+		spec.ok = true;
+	}
 }
 
 RenderingServerTypes::ShaderNativeSourceCode ShaderGLES3::version_get_native_source_code(RID p_version) {
@@ -849,6 +944,10 @@ void ShaderGLES3::set_shader_cache_save_debug(bool p_enable) {
 }
 
 String ShaderGLES3::shader_cache_dir;
+LocalVector<ShaderGLES3::PendingSpecialization> ShaderGLES3::pending_specializations;
+bool ShaderGLES3::defer_compilation = false;
+uint32_t ShaderGLES3::deferred_draw_count = 0;
+uint64_t ShaderGLES3::last_deferred_usec = 0;
 bool ShaderGLES3::shader_cache_save_compressed = true;
 bool ShaderGLES3::shader_cache_save_compressed_zstd = true;
 bool ShaderGLES3::shader_cache_save_debug = true;

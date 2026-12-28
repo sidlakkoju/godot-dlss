@@ -453,8 +453,22 @@ uint64_t Utilities::get_rendering_info(RSE::RenderingInfo p_info) {
 		return buffer_mem_cache;
 	} else if (p_info == RSE::RENDERING_INFO_VIDEO_MEM_USED) {
 		return texture_mem_cache + buffer_mem_cache + render_buffer_mem_cache;
+	} else if (p_info == RSE::RENDERING_INFO_DRAWS_WAITING_FOR_SHADERS) {
+		return ShaderGLES3::get_deferred_draw_count();
 	}
 	return 0;
+}
+
+void Utilities::set_defer_shader_compilation(bool p_enable) {
+	if (p_enable) {
+		ShaderGLES3::begin_deferred_compilation();
+	} else {
+		ShaderGLES3::end_deferred_compilation();
+	}
+}
+
+bool Utilities::is_deferring_shader_compilation() const {
+	return ShaderGLES3::is_deferring_compilation();
 }
 
 String Utilities::get_video_adapter_name() const {
