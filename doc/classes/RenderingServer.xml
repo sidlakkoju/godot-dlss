@@ -4310,6 +4310,15 @@
 				Sets the default texture repeat mode for the specified [param viewport] RID.
 			</description>
 		</method>
+		<method name="viewport_set_defer_shader_compilation">
+			<return type="void" />
+			<param index="0" name="viewport" type="RID" />
+			<param index="1" name="enable" type="bool" />
+			<description>
+				If [code]true[/code], 3D surfaces in this viewport whose shader isn't compiled yet are left out until it is, instead of holding up the frame. This lets the driver compile several shaders at a time. Use it to prepare shaders behind a loading screen, and see [constant RENDERING_INFO_DRAWS_WAITING_FOR_SHADERS] for whether anything is still missing.
+				[b]Note:[/b] This only has an effect in the Compatibility renderer on the Web.
+			</description>
+		</method>
 		<method name="viewport_set_disable_2d">
 			<return type="void" />
 			<param index="0" name="viewport" type="RID" />
@@ -6308,6 +6317,9 @@
 		</constant>
 		<constant name="RENDERING_INFO_PIPELINE_COMPILATIONS_SPECIALIZATION" value="10" enum="RenderingInfo">
 			Number of pipeline compilations that were triggered to optimize the current scene. These compilations are done in the background and should not cause any stutters whatsoever.
+		</constant>
+		<constant name="RENDERING_INFO_DRAWS_WAITING_FOR_SHADERS" value="11" enum="RenderingInfo">
+			Number of draws left out of the last picture of a viewport with [method viewport_set_defer_shader_compilation] enabled, because their shader wasn't compiled yet. Once it is [code]0[/code], the picture is complete. This is always [code]0[/code] when not using the Compatibility renderer.
 		</constant>
 		<constant name="PIPELINE_SOURCE_CANVAS" value="0" enum="PipelineSource">
 			Pipeline compilation that was triggered by the 2D canvas renderer.

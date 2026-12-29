@@ -220,6 +220,8 @@ public:
 	virtual void update_memory_info() override;
 
 	virtual uint64_t get_rendering_info(RSE::RenderingInfo p_info) override;
+	virtual void set_defer_shader_compilation(bool p_enable) override;
+	virtual bool is_deferring_shader_compilation() const override;
 	virtual String get_video_adapter_name() const override;
 	virtual String get_video_adapter_vendor() const override;
 	virtual RenderingDeviceEnums::DeviceType get_video_adapter_type() const override { return RenderingDeviceEnums::DeviceType::DEVICE_TYPE_OTHER; }

@@ -85,6 +85,7 @@ public:
 		bool viewport_render_direct_to_screen = false;
 
 		bool disable_2d = false;
+		bool defer_shader_compilation = false;
 		RSE::ViewportEnvironmentMode disable_environment = RSE::VIEWPORT_ENVIRONMENT_INHERIT;
 		bool disable_3d = false;
 		bool measure_render_time = false;
@@ -252,6 +253,7 @@ public:
 	const RendererSceneRender::CameraData *viewport_get_prev_camera_data(RID p_viewport);
 
 	void viewport_set_disable_2d(RID p_viewport, bool p_disable);
+	void viewport_set_defer_shader_compilation(RID p_viewport, bool p_enable);
 	void viewport_set_environment_mode(RID p_viewport, RSE::ViewportEnvironmentMode p_mode);
 	void viewport_set_disable_3d(RID p_viewport, bool p_disable);
 
