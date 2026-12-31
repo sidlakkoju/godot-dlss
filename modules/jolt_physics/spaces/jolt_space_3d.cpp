@@ -39,6 +39,7 @@
 #include "../shapes/jolt_shape_3d.h"
 #include "jolt_body_activation_listener_3d.h"
 #include "jolt_contact_listener_3d.h"
+#include "jolt_job_system.h"
 #include "jolt_layers.h"
 #include "jolt_physics_direct_space_state_3d.h"
 
@@ -63,7 +64,7 @@ constexpr double SPACE_DEFAULT_SOLVER_ITERATIONS = 8;
 
 } // namespace
 
-void JoltSpace3D::_pre_step(float p_step) {
+JPH::JobSystem *JoltSpace3D::_pre_step(float p_step) {
 	flush_pending_objects();
 
 	while (needs_optimization_list.first()) {
@@ -94,6 +95,7 @@ void JoltSpace3D::_pre_step(float p_step) {
 	}
 
 	physics_system->SetBodyActivationListener(body_activation_listener);
+	return job_system->pre_step(active_rigid_body_count, active_soft_body_count);
 }
 
 void JoltSpace3D::_post_step(float p_step) {
@@ -109,7 +111,7 @@ void JoltSpace3D::_post_step(float p_step) {
 	}
 }
 
-JoltSpace3D::JoltSpace3D(JPH::JobSystem *p_job_system, JPH::TempAllocator *p_temp_allocator) :
+JoltSpace3D::JoltSpace3D(JoltJobSystem *p_job_system, JPH::TempAllocator *p_temp_allocator) :
 		job_system(p_job_system),
 		temp_allocator(p_temp_allocator),
 		layers(new JoltLayers()),
@@ -188,9 +190,9 @@ void JoltSpace3D::step(float p_step) {
 	stepping = true;
 	last_step = p_step;
 
-	_pre_step(p_step);
+	JPH::JobSystem *step_jobs = _pre_step(p_step);
 
-	const JPH::EPhysicsUpdateError update_error = physics_system->Update(p_step, 1, temp_allocator, job_system);
+	const JPH::EPhysicsUpdateError update_error = physics_system->Update(p_step, 1, temp_allocator, step_jobs);
 
 	if ((update_error & JPH::EPhysicsUpdateError::ManifoldCacheFull) != JPH::EPhysicsUpdateError::None) {
 		WARN_PRINT_ONCE(vformat("Jolt Physics manifold cache exceeded capacity and contacts were ignored. "
@@ -216,6 +218,7 @@ void JoltSpace3D::step(float p_step) {
 	_post_step(p_step);
 
 	stepping = false;
+	job_system->post_step();
 }
 
 void JoltSpace3D::call_queries() {
