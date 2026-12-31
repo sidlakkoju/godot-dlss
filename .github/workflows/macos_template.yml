@@ -1,0 +1,20 @@
+name: macOS template
+on:
+  push:
+    branches: ["*-dlss"]
+    tags: ["*-dlss.*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}|${{ github.ref_name }}
+  cancel-in-progress: true
+
+jobs:
+  template:
+    uses: ./.github/workflows/apple_template.yml
+    with:
+      platform: macos
