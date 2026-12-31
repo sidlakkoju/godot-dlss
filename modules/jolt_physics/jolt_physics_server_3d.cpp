@@ -1646,11 +1646,7 @@ void JoltPhysicsServer3D::step(real_t p_step) {
 	}
 
 	for (JoltSpace3D *active_space : active_spaces) {
-		job_system->pre_step();
-
 		active_space->step((float)p_step);
-
-		job_system->post_step();
 	}
 }
 

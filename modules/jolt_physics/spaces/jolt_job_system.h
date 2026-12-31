@@ -36,6 +36,7 @@
 #include <Jolt/Jolt.h>
 
 #include <Jolt/Core/FixedSizeFreeList.h>
+#include <Jolt/Core/JobSystemSingleThreaded.h>
 #include <Jolt/Core/JobSystemWithBarrier.h>
 
 #include <atomic>
@@ -76,9 +77,11 @@ class JoltJobSystem final : public JPH::JobSystemWithBarrier {
 
 	// TODO: Check whether the usage of SpinLock is justified or if this should be a mutex instead.
 	inline static SpinLock timings_lock;
+	bool profiling = false;
 #endif
 
 	JPH::FixedSizeFreeList<Job> jobs;
+	JPH::JobSystemSingleThreaded single_threaded;
 
 	int thread_count = 0;
 
@@ -94,7 +97,7 @@ class JoltJobSystem final : public JPH::JobSystemWithBarrier {
 public:
 	JoltJobSystem();
 
-	void pre_step();
+	JPH::JobSystem *pre_step(uint32_t p_active_rigid_bodies, uint32_t p_active_soft_bodies);
 	void post_step();
 
 #ifdef DEBUG_ENABLED

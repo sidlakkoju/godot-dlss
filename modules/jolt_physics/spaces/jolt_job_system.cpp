@@ -160,12 +160,22 @@ void JoltJobSystem::_reclaim_jobs() {
 
 JoltJobSystem::JoltJobSystem() :
 		JPH::JobSystemWithBarrier(JPH::cMaxPhysicsBarriers),
+		single_threaded(JPH::cMaxPhysicsJobs),
 		thread_count(MAX(1, WorkerThreadPool::get_singleton()->get_thread_count())) {
 	jobs.Init(JPH::cMaxPhysicsJobs, JPH::cMaxPhysicsJobs);
 }
 
-void JoltJobSystem::pre_step() {
-	// Nothing to do.
+JPH::JobSystem *JoltJobSystem::pre_step(uint32_t p_active_rigid_bodies, uint32_t p_active_soft_bodies) {
+	constexpr uint32_t ACTIVE_BODY_BATCH_SIZE = 16;
+	if (p_active_rigid_bodies > ACTIVE_BODY_BATCH_SIZE || p_active_soft_bodies > 0) {
+		return this;
+	}
+#ifdef DEBUG_ENABLED
+	if (profiling) {
+		return this;
+	}
+#endif
+	return &single_threaded;
 }
 
 void JoltJobSystem::post_step() {
@@ -179,7 +189,8 @@ void JoltJobSystem::flush_timings() {
 
 	EngineDebugger *engine_debugger = EngineDebugger::get_singleton();
 
-	if (engine_debugger->is_profiling(profiler_name)) {
+	profiling = engine_debugger->is_profiling(profiler_name);
+	if (profiling) {
 		Array timings;
 
 		for (const KeyValue<const void *, uint64_t> &E : timings_by_job) {
