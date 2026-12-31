@@ -14,8 +14,8 @@ everything else keeps using FSR 2. DLSS is off unless you compile it in and
 your project turns it on. Without `dlss=yes` you get a normal Godot build.
 
 There are no binary downloads with DLSS. [Licensing](#licensing) explains why.
-Releases can include a [Web export template](#web-export-template), which has no
-NVIDIA code.
+Releases can include [Web](#web-export-template) and
+[Apple export templates](#ios-and-macos-export-templates) built without NVIDIA code.
 
 ## Requirements
 
@@ -91,6 +91,34 @@ python misc/scripts/build_web_template.py web_dlink_nothreads_release.zip
 
 The workflow prints the SHA-256 of its file. Yours can differ, because the engine
 embeds data that Python compresses, and zlib versions compress differently.
+
+### iOS and macOS export templates
+
+The `iOS template` and `macOS template` workflows publish `ios.zip` and
+`macos.zip` as build artifacts. Both include debug and release builds.
+The iOS libraries target arm64 devices and arm64 simulators. On macOS, Godot
+combines the arm64 and x86_64 executables when you export a Universal app.
+
+To build locally on a Mac, install Xcode 26.5, Python 3.14.10 and SCons 4.11.1.
+Install the shared dependencies from the repository root.
+
+```sh
+python misc/scripts/install_accesskit.py
+misc/scripts/install_moltenvk.sh
+```
+
+For iOS, run `python misc/scripts/build_ios_template.py ios.zip`. For macOS,
+install ANGLE and build the template.
+
+```sh
+python misc/scripts/install_angle.py
+python misc/scripts/build_macos_template.py macos.zip
+```
+
+Each script prints the SHA-256 of the ZIP. CI packages the same binaries twice
+with different file timestamps, compares the archives byte for byte and tests
+both export modes with Godot 4.8. The workflow summary includes the commit and
+the checksum to use when attaching the ZIP to a release.
 
 ## Using DLSS in a project
 

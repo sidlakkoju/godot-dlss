@@ -1,0 +1,130 @@
+name: Build an Apple export template
+on:
+  workflow_call:
+    inputs:
+      platform:
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  PLATFORM: ${{ inputs.platform }}
+  PYTHON_VERSION: "3.14.10"
+
+jobs:
+  build:
+    name: Build ${{ inputs.platform }} ${{ matrix.target }}
+    runs-on: macos-26
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [release, debug]
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.5.app/Contents/Developer
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+
+      - name: Restore Godot build cache
+        uses: ./.github/actions/godot-cache-restore
+        with:
+          cache-name: ${{ inputs.platform }}-template-${{ matrix.target }}-xcode26.5
+        continue-on-error: true
+
+      - uses: ./.github/actions/godot-deps
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          python-arch: arm64
+
+      - name: Install build dependencies
+        run: |
+          xcodebuild -version
+          python misc/scripts/install_accesskit.py
+          if [ "$PLATFORM" = macos ]; then
+            misc/scripts/install_moltenvk.sh
+            python misc/scripts/install_angle.py
+          fi
+
+      - name: Compile and check architectures
+        run: |
+          python "misc/scripts/build_${PLATFORM}_template.py" --build-only "$TARGET" binaries \
+            "cache_path=$GITHUB_WORKSPACE/.scons_cache/"
+          if [ "$PLATFORM" = macos ]; then
+            "binaries/godot_macos_${TARGET}.arm64" --version
+          fi
+
+      - name: Save Godot build cache
+        uses: ./.github/actions/godot-cache-save
+        with:
+          cache-name: ${{ inputs.platform }}-template-${{ matrix.target }}-xcode26.5
+        continue-on-error: true
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ inputs.platform }}-binaries-${{ matrix.target }}
+          path: binaries/
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: true
+
+  package:
+    name: Package and test ${{ inputs.platform }}.zip
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: ${{ inputs.platform }}-binaries-*
+          merge-multiple: true
+          path: binaries
+
+      - name: Install iOS frameworks
+        if: inputs.platform == 'ios'
+        run: |
+          python misc/scripts/install_accesskit.py
+          misc/scripts/install_moltenvk.sh
+
+      - name: Package twice and compare
+        run: |
+          python "misc/scripts/build_${PLATFORM}_template.py" --package-only binaries "$PLATFORM.zip"
+          touch binaries/*
+          python "misc/scripts/build_${PLATFORM}_template.py" --package-only binaries repeat.zip
+          cmp "$PLATFORM.zip" repeat.zip
+          {
+            echo "Built from $(git rev-parse HEAD) with Xcode 26.5. Both packages have the same SHA-256."
+            echo '```'
+            sha256sum "$PLATFORM.zip"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Export a project with Godot 4.8
+        run: |
+          curl -fL --retry 3 -o editor.zip https://github.com/godotengine/godot/releases/download/4.8-stable/Godot_v4.8-stable_linux.x86_64.zip
+          echo "df6cc1aa1dab73ae61bfe9607a4cbcd8e9d8312f1c2792bc7234c2c3bb3b8893  editor.zip" | sha256sum -c -
+          unzip -q editor.zip
+          python tests/python_build/validate_apple_template.py ./Godot_v4.8-stable_linux.x86_64 "$PLATFORM.zip"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ inputs.platform }}
+          path: ${{ inputs.platform }}.zip
+          if-no-files-found: error
+          retention-days: 90
+          compression-level: 0
+          overwrite: true
