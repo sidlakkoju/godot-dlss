@@ -3,6 +3,7 @@
 import argparse
 import os
 import plistlib
+import shutil
 import subprocess
 import tempfile
 import zipfile
@@ -55,11 +56,22 @@ def main() -> None:
         root = Path(directory).resolve()
         project = root / "project"
         project.mkdir()
-        (project / "project.godot").write_text('config_version=5\n[application]\nconfig/name="Test"\n')
+        shutil.copyfile(Path(__file__).resolve().parents[1] / "data/images/icon.png", project / "icon.png")
+        (project / "project.godot").write_text("""config_version=5
+[application]
+config/name="Test"
+config/icon="res://icon.png"
+run/main_scene="res://main.tscn"
+[rendering]
+textures/vram_compression/import_etc2_astc=true
+""")
+        (project / "main.tscn").write_text('[gd_scene format=3]\n\n[node name="Main" type="Node"]\n')
         (project / "export_presets.cfg").write_text(f"""[preset.0]
 name="Test"
 platform="{platform}"
 export_filter="all_resources"
+include_filter=""
+exclude_filter=""
 
 [preset.0.options]
 custom_template/debug="{template}"
