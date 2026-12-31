@@ -2222,6 +2222,12 @@ void RendererSceneCull::_light_instance_setup_directional_shadow(int p_shadow_in
 
 	bool overlap = RSG::light_storage->light_directional_get_blend_splits(p_instance->base);
 
+	const Vector4 *cam_columns = p_cam_projection.columns;
+	const bool centered_projection = cam_columns[0] == Vector4(cam_columns[0][0], 0, 0, 0) && cam_columns[1] == Vector4(0, cam_columns[1][1], 0, 0) && cam_columns[2][0] == 0 && cam_columns[2][1] == 0 && cam_columns[3][0] == 0 && cam_columns[3][1] == 0;
+	const real_t extra_blur = MAX(RSG::light_storage->light_get_param(p_instance->base, RSE::LIGHT_PARAM_SHADOW_BLUR) - 1.0, 0.0);
+	const Vector2 near_plane = p_cam_orthogonal ? Vector2() : p_cam_projection.get_viewport_half_extents();
+	const real_t volumetric_fog_overhang = Vector3(near_plane.x, near_plane.y, p_cam_projection.get_z_near()).length();
+
 	cull.shadow_count = p_shadow_index + 1;
 	cull.shadows[p_shadow_index].cascade_count = splits;
 	cull.shadows[p_shadow_index].light_instance = light->instance;
@@ -2395,6 +2401,13 @@ void RendererSceneCull::_light_instance_setup_directional_shadow(int p_shadow_in
 			cull.shadows[p_shadow_index].cascades[i].bias_scale = (z_max - z_min_cam);
 			cull.shadows[p_shadow_index].cascades[i].range_begin = z_max - z_vec.dot(p_cam_transform.origin);
 			cull.shadows[p_shadow_index].cascades[i].uv_scale = uv_scale;
+
+			Rect2 visible_rect(0, 0, 1, 1);
+			if (centered_projection) {
+				const Rect2 visible_area = Rect2(x_min - x_min_cam, y_min - y_min_cam, x_max - x_min, y_max - y_min).grow(soft_shadow_expand * extra_blur + volumetric_fog_overhang);
+				visible_rect = Rect2(visible_area.position * uv_scale, visible_area.size * uv_scale);
+			}
+			cull.shadows[p_shadow_index].cascades[i].visible_rect = visible_rect;
 		}
 	}
 }
@@ -3515,6 +3528,7 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 				}
 				render_shadow_data[max_shadows_used].light = cull.shadows[i].light_instance;
 				render_shadow_data[max_shadows_used].pass = j;
+				render_shadow_data[max_shadows_used].visible_rect = c.visible_rect;
 				render_shadow_data[max_shadows_used].instances.merge_unordered(scene_cull_result.directional_shadows[i].cascade_geometry_instances[j]);
 				max_shadows_used++;
 			}
