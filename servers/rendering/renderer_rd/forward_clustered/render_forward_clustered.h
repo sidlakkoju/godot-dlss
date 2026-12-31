@@ -177,7 +177,9 @@ private:
 
 	void _update_render_base_uniform_set();
 	RID _setup_sdfgi_render_pass_uniform_set(RID p_albedo_texture, RID p_emission_texture, RID p_emission_aniso_texture, RID p_geom_facing_texture, const RendererRD::MaterialStorage::Samplers &p_samplers, uint32_t p_uniform_buffer_index);
-	RID _setup_render_pass_uniform_set(RenderListType p_render_list, const RenderDataRD *p_render_data, bool p_is_multiview, RID p_radiance_texture, const RendererRD::MaterialStorage::Samplers &p_samplers, uint32_t p_uniform_buffer_index, bool p_use_directional_shadow_atlas = false);
+	RID _setup_render_pass_uniform_set(RenderListType p_render_list, const RenderDataRD *p_render_data, bool p_is_multiview, RID p_radiance_texture, const RendererRD::MaterialStorage::Samplers &p_samplers, uint32_t p_uniform_buffer_index, bool p_use_directional_shadow_atlas = false, const RendererRD::MaterialStorage::Samplers *p_prepass_samplers = nullptr);
+
+	RendererRD::MaterialStorage::Samplers prepass_samplers;
 
 	struct BestFitNormal {
 		BestFitNormalShaderRD shader;
@@ -224,6 +226,8 @@ private:
 		GeometryInstanceSurfaceDataCache **elements = nullptr;
 		RenderElementInfo *element_info = nullptr;
 		int element_count = 0;
+		const uint32_t *batches = nullptr;
+		uint32_t batch_count = 0;
 		bool reverse_cull = false;
 		PassMode pass_mode = PASS_MODE_COLOR;
 		uint32_t color_pass_flags = 0;
@@ -520,6 +524,7 @@ private:
 			FLAG_USES_PARTICLE_TRAILS = 65536,
 			FLAG_USES_MOTION_VECTOR = 131072,
 			FLAG_USES_STENCIL = 262144,
+			FLAG_HAS_OPAQUE_LAYERS = 1048576,
 		};
 
 		union {
@@ -704,6 +709,16 @@ private:
 	struct RenderList {
 		LocalVector<GeometryInstanceSurfaceDataCache *> elements;
 		LocalVector<RenderElementInfo> element_info;
+
+		struct BatchDistance {
+			uint32_t first_element;
+			uint32_t band;
+		};
+
+		LocalVector<BatchDistance> batch_distances;
+		LocalVector<uint32_t> near_to_far_batches;
+
+		void sort_batches_near_to_far();
 
 		void clear() {
 			elements.clear();

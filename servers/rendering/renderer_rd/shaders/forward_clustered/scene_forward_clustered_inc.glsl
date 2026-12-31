@@ -406,9 +406,15 @@ layout(set = 1, binding = 9, std430) buffer restrict readonly ClusterBuffer {
 }
 cluster_buffer;
 
+#ifdef MODE_RENDER_NORMAL_ROUGHNESS
+layout(set = 1, binding = 10) uniform sampler prepass_sampler_clamp;
+
+layout(set = 1, binding = 11) uniform sampler prepass_sampler_repeat;
+#else
 layout(set = 1, binding = 10) uniform sampler decal_sampler;
 
 layout(set = 1, binding = 11) uniform sampler light_projector_sampler;
+#endif
 
 layout(set = 1, binding = 12 + 0) uniform sampler SAMPLER_NEAREST_CLAMP;
 layout(set = 1, binding = 12 + 1) uniform sampler SAMPLER_LINEAR_CLAMP;

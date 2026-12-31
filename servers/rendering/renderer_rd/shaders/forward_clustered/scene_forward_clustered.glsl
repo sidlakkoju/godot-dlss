@@ -878,6 +878,11 @@ void main() {
 #include "../half_inc.glsl"
 #include "scene_forward_clustered_inc.glsl"
 
+#if defined(MODE_RENDER_NORMAL_ROUGHNESS) && !defined(DEPTH_USED) && !defined(DISCARD_USED) && !defined(ALPHA_SCISSOR_USED) && !defined(ALPHA_HASH_USED) && !defined(ALPHA_ANTIALIASING_EDGE_USED) && !defined(USE_OPAQUE_PREPASS)
+#define SAMPLER_LINEAR_WITH_MIPMAPS_ANISOTROPIC_CLAMP prepass_sampler_clamp
+#define SAMPLER_LINEAR_WITH_MIPMAPS_ANISOTROPIC_REPEAT prepass_sampler_repeat
+#endif
+
 /* Varyings */
 
 #if defined(TEXTURE_STREAMING) && !defined(MODE_RENDER_DEPTH) && (defined(UV_USED) || defined(STREAMING_LOD_USED))
