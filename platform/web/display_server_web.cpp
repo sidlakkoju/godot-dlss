@@ -1145,7 +1145,9 @@ DisplayServerWeb::DisplayServerWeb(const String &p_rendering_driver, DisplayServ
 		attributes.alpha = OS::get_singleton()->is_layered_allowed();
 		attributes.antialias = false;
 		attributes.majorVersion = 2;
+#ifdef PROXY_TO_PTHREAD_ENABLED
 		attributes.explicitSwapControl = true;
+#endif
 
 		webgl_ctx = emscripten_webgl_create_context(canvas_id, &attributes);
 		webgl2_inited = webgl_ctx && emscripten_webgl_make_context_current(webgl_ctx) == EMSCRIPTEN_RESULT_SUCCESS;
@@ -1514,7 +1516,7 @@ bool DisplayServerWeb::get_swap_cancel_ok() {
 }
 
 void DisplayServerWeb::swap_buffers() {
-#ifdef GLES3_ENABLED
+#if defined(GLES3_ENABLED) && defined(PROXY_TO_PTHREAD_ENABLED)
 	if (webgl_ctx) {
 		emscripten_webgl_commit_frame();
 	}
