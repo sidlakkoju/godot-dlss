@@ -363,7 +363,8 @@ public:
 	void _add_to_batch(uint32_t &r_index, bool &r_batch_broken);
 	void _allocate_instance_data_buffer();
 	void _allocate_instance_buffer();
-	void _enable_attributes(uint32_t p_start, bool p_primitive, uint32_t p_rate = 1);
+	void _enable_attributes(uint32_t p_rate = 1);
+	void _set_attribute_pointers(uint32_t p_start, bool p_primitive);
 
 	void set_time(double p_time);
 

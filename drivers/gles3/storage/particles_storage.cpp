@@ -176,6 +176,8 @@ void ParticlesStorage::_particles_free_data(Particles *particles) {
 		GLES3::Utilities::get_singleton()->buffer_free_data(particles->frame_params_ubo);
 		particles->frame_params_ubo = 0;
 	}
+
+	MeshStorage::get_singleton()->instance_buffer_freed();
 }
 
 void ParticlesStorage::particles_set_amount(RID p_particles, int p_amount) {

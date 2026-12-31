@@ -89,12 +89,21 @@ private:
 		HashMap<StringName, CharString> code_sections;
 		Vector<CharString> custom_defines;
 
+		struct UniformValue {
+			uint32_t offset = 0;
+			uint32_t size = 0;
+			bool known = false;
+		};
+
 		struct Specialization {
 			GLuint id;
 			GLuint vert_id;
 			GLuint frag_id;
 			LocalVector<GLint> uniform_location;
 			LocalVector<GLint> texture_uniform_locations;
+			LocalVector<UniformValue> uniform_values;
+			LocalVector<uint8_t> uniform_value_data;
+			uint32_t uniform_values_epoch = 0;
 			bool build_queued = false;
 			bool ok = false;
 			// Submitted to the driver, but not checked yet. See begin_deferred_compilation().
@@ -128,6 +137,11 @@ private:
 	static uint32_t deferred_draw_count;
 	static uint64_t last_deferred_usec;
 	bool can_defer_compilation = false;
+
+	static GLuint bound_program;
+	static uint32_t uniform_values_epoch;
+
+	static void _use_program(GLuint p_program);
 
 	void _submit_specialization(Version::Specialization &spec, uint32_t p_variant, Version *p_version, uint64_t p_specialization);
 	void _finish_specialization(Version::Specialization &spec, uint32_t p_variant, Version *p_version, uint64_t p_specialization);
@@ -258,21 +272,13 @@ protected:
 			return false;
 		}
 
-		glUseProgram(spec->id);
+		_use_program(spec->id);
 		current_shader = spec;
 		return true;
 	}
 
-	_FORCE_INLINE_ int _version_get_uniform(int p_which, RID p_version, int p_variant, uint64_t p_specialization) {
-		ERR_FAIL_INDEX_V(p_which, uniform_count, -1);
-		Version *version = version_owner.get_or_null(p_version);
-		ERR_FAIL_NULL_V(version, -1);
-		ERR_FAIL_INDEX_V(p_variant, int(version->variants.size()), -1);
-		Version::Specialization *spec = version->variants[p_variant].getptr(p_specialization);
-		ERR_FAIL_NULL_V(spec, -1);
-		ERR_FAIL_INDEX_V(p_which, int(spec->uniform_location.size()), -1);
-		return spec->uniform_location[p_which];
-	}
+	int _version_get_uniform(int p_which, RID p_version, int p_variant, uint64_t p_specialization);
+	int _version_get_changed_uniform(int p_which, RID p_version, int p_variant, uint64_t p_specialization, const void *p_value, uint32_t p_size);
 
 	virtual void _init() = 0;
 
@@ -284,6 +290,8 @@ public:
 	bool version_is_valid(RID p_version);
 
 	bool version_free(RID p_version);
+
+	static void unbind_program() { _use_program(0); }
 
 	// In between, a scene shader that is missing is handed to the driver without waiting for it, and binding it fails
 	// until it's ready, so that the driver can compile several at a time. The caller must skip what it was about to draw.

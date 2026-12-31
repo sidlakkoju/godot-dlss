@@ -2784,7 +2784,7 @@ void CanvasMaterialData::update_parameters(const HashMap<StringName, Variant> &p
 	update_parameters_internal(p_parameters, p_uniform_dirty, p_textures_dirty, shader_data->uniforms, shader_data->ubo_offsets.ptr(), shader_data->texture_uniforms, shader_data->default_texture_params, shader_data->ubo_size, false);
 }
 
-static void bind_uniforms_generic(const Vector<RID> &p_textures, const Vector<ShaderCompiler::GeneratedCode::Texture> &p_texture_uniforms, int texture_offset = 0, const RSE::CanvasItemTextureFilter *filter_mapping = filter_from_uniform, const RSE::CanvasItemTextureRepeat *repeat_mapping = repeat_from_uniform) {
+static void bind_uniforms_generic(const Vector<RID> &p_textures, const Vector<ShaderCompiler::GeneratedCode::Texture> &p_texture_uniforms, int texture_offset = 0, const RSE::CanvasItemTextureFilter *filter_mapping = filter_from_uniform, const RSE::CanvasItemTextureRepeat *repeat_mapping = repeat_from_uniform, BoundTextures *r_bound_textures = nullptr) {
 	const RID *textures = p_textures.ptr();
 	const ShaderCompiler::GeneratedCode::Texture *texture_uniforms = p_texture_uniforms.ptr();
 	int texture_uniform_index = 0;
@@ -2794,18 +2794,25 @@ static void bind_uniforms_generic(const Vector<RID> &p_textures, const Vector<Sh
 		GLES3::Texture *texture = TextureStorage::get_singleton()->get_texture(textures[ti]);
 		const ShaderCompiler::GeneratedCode::Texture &texture_uniform = texture_uniforms[texture_uniform_index];
 		if (texture) {
-			glActiveTexture(GL_TEXTURE0 + texture_offset + ti);
 			GLenum target = target_from_type[texture_uniform.type];
 			if (target == _GL_TEXTURE_EXTERNAL_OES && !GLES3::Config::get_singleton()->external_texture_supported) {
 				target = GL_TEXTURE_2D;
 			}
-			glBindTexture(target, texture->tex_id);
 			if (texture->render_target) {
 				texture->render_target->used_in_frame = true;
 			}
 
-			texture->gl_set_filter(filter_mapping[int(texture_uniform.filter)]);
-			texture->gl_set_repeat(repeat_mapping[int(texture_uniform.repeat)]);
+			const RSE::CanvasItemTextureFilter filter = filter_mapping[int(texture_uniform.filter)];
+			const RSE::CanvasItemTextureRepeat repeat = repeat_mapping[int(texture_uniform.repeat)];
+			const bool needs_bind = !r_bound_textures || r_bound_textures->needs_bind(texture_offset + ti, target, texture->tex_id);
+			if (needs_bind || !texture->gl_has_sampling(filter, repeat)) {
+				glActiveTexture(GL_TEXTURE0 + texture_offset + ti);
+				if (needs_bind) {
+					glBindTexture(target, texture->tex_id);
+				}
+				texture->gl_set_filter(filter);
+				texture->gl_set_repeat(repeat);
+			}
 		}
 		texture_uniform_count++;
 		if (texture_uniform_count >= texture_uniform.array_size) {
@@ -3285,10 +3292,15 @@ GLES3::MaterialData *GLES3::_create_scene_material_func(ShaderData *p_shader) {
 }
 
 void SceneMaterialData::bind_uniforms() {
+	BoundTextures bound_textures;
+	bind_uniforms(bound_textures);
+}
+
+void SceneMaterialData::bind_uniforms(BoundTextures &r_bound_textures) {
 	// Bind Material Uniforms
 	glBindBufferBase(GL_UNIFORM_BUFFER, SCENE_MATERIAL_UNIFORM_LOCATION, uniform_buffer);
 
-	bind_uniforms_generic(texture_cache, shader_data->texture_uniforms);
+	bind_uniforms_generic(texture_cache, shader_data->texture_uniforms, 0, filter_from_uniform, repeat_from_uniform, &r_bound_textures);
 }
 
 /* Particles SHADER */

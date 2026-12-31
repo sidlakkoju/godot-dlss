@@ -1070,6 +1070,9 @@ void MeshStorage::_mesh_surface_generate_version_for_input_mask(Mesh::Surface::V
 	v.uses_motion_vectors = p_uses_motion_vectors;
 	v.current_vertex_buffer = p_current_vertex_buffer;
 	v.prev_vertex_buffer = p_prev_vertex_buffer;
+	v.index_buffer = 0;
+	v.instance_attribs = Mesh::Surface::InstanceAttribs();
+	v.prev_instance_attribs = Mesh::Surface::InstanceAttribs();
 }
 
 void MeshStorage::mesh_surface_remove(RID p_mesh, int p_surface) {
@@ -1600,6 +1603,7 @@ void MeshStorage::_multimesh_allocate_data(RID p_multimesh, int p_instances, RSE
 		if (multimesh->buffer[i] != 0) {
 			GLES3::Utilities::get_singleton()->buffer_free_data(multimesh->buffer[i]);
 			multimesh->buffer[i] = 0;
+			instance_buffer_freed();
 		}
 	}
 
@@ -2321,34 +2325,64 @@ void MeshStorage::_update_dirty_multimesh(MultiMesh *p_multimesh, bool p_uses_mo
 	}
 }
 
-void GLES3::MeshStorage::multimesh_vertex_attrib_setup(GLuint p_instance_buffer, uint32_t p_stride, bool p_uses_format_2d, bool p_has_color_or_custom_data, int p_attrib_base_index) {
+void MeshStorage::_version_disable_instance_attribs(Mesh::Surface::Version *p_version) {
+	glBindVertexArray(p_version->vertex_array);
+	for (uint32_t i = 0; i < INSTANCE_ATTRIB_COUNT; i++) {
+		if (p_version->instance_attribs.enabled & (1 << i)) {
+			glDisableVertexAttribArray(INSTANCE_ATTRIB_BASE + i);
+		}
+		if (p_version->prev_instance_attribs.enabled & (1 << i)) {
+			glDisableVertexAttribArray(PREV_INSTANCE_ATTRIB_BASE + i);
+		}
+	}
+	p_version->instance_attribs.enabled = 0;
+	p_version->prev_instance_attribs.enabled = 0;
+}
+
+void MeshStorage::version_set_instance_attribs(Mesh::Surface::Version *p_version, GLuint p_instance_buffer, uint32_t p_stride, bool p_uses_format_2d, bool p_has_color_or_custom_data, bool p_previous) {
+	Mesh::Surface::InstanceAttribs &state = p_previous ? p_version->prev_instance_attribs : p_version->instance_attribs;
+	const uint32_t enabled = 0b0011 | (p_uses_format_2d ? 0 : 0b0100) | (p_has_color_or_custom_data ? 0b1000 : 0);
+	if (state.enabled == enabled && state.buffer == p_instance_buffer && state.buffer_epoch == instance_buffer_epoch && state.stride == p_stride) {
+		return;
+	}
+
 	glBindBuffer(GL_ARRAY_BUFFER, p_instance_buffer);
 
-	glEnableVertexAttribArray(p_attrib_base_index + 0);
-	glVertexAttribPointer(p_attrib_base_index + 0, 4, GL_FLOAT, GL_FALSE, p_stride * sizeof(float), CAST_INT_TO_UCHAR_PTR(0));
-	glVertexAttribDivisor(p_attrib_base_index + 0, 1);
-	glEnableVertexAttribArray(p_attrib_base_index + 1);
-	glVertexAttribPointer(p_attrib_base_index + 1, 4, GL_FLOAT, GL_FALSE, p_stride * sizeof(float), CAST_INT_TO_UCHAR_PTR(sizeof(float) * 4));
-	glVertexAttribDivisor(p_attrib_base_index + 1, 1);
-	if (!p_uses_format_2d) {
-		glEnableVertexAttribArray(p_attrib_base_index + 2);
-		glVertexAttribPointer(p_attrib_base_index + 2, 4, GL_FLOAT, GL_FALSE, p_stride * sizeof(float), CAST_INT_TO_UCHAR_PTR(sizeof(float) * 8));
-		glVertexAttribDivisor(p_attrib_base_index + 2, 1);
+	const uint32_t base = p_previous ? PREV_INSTANCE_ATTRIB_BASE : INSTANCE_ATTRIB_BASE;
+	const uint32_t stride = p_stride * sizeof(float);
+	for (uint32_t i = 0; i < INSTANCE_ATTRIB_COUNT; i++) {
+		const uint32_t bit = 1 << i;
+		if (!(enabled & bit)) {
+			if (!state.known || (state.enabled & bit)) {
+				glDisableVertexAttribArray(base + i);
+			}
+			continue;
+		}
+		if (i == INSTANCE_ATTRIB_COUNT - 1) {
+			const uint32_t color_custom_offset = p_uses_format_2d ? 8 : 12;
+			glVertexAttribIPointer(base + i, 4, GL_UNSIGNED_INT, stride, CAST_INT_TO_UCHAR_PTR(color_custom_offset * sizeof(float)));
+		} else {
+			glVertexAttribPointer(base + i, 4, GL_FLOAT, GL_FALSE, stride, CAST_INT_TO_UCHAR_PTR(i * 4 * sizeof(float)));
+		}
+		if (!(state.enabled & bit)) {
+			glEnableVertexAttribArray(base + i);
+			glVertexAttribDivisor(base + i, 1);
+		}
 	}
 
-	if (p_has_color_or_custom_data) {
-		uint32_t color_custom_offset = p_uses_format_2d ? 8 : 12;
-		glEnableVertexAttribArray(p_attrib_base_index + 3);
-		glVertexAttribIPointer(p_attrib_base_index + 3, 4, GL_UNSIGNED_INT, p_stride * sizeof(float), CAST_INT_TO_UCHAR_PTR(color_custom_offset * sizeof(float)));
-		glVertexAttribDivisor(p_attrib_base_index + 3, 1);
-	} else {
-		// Set all default instance color and custom data values to 1.0 or 0.0 using a compressed format.
-		uint16_t zero = Math::make_half_float(0.0f);
-		uint16_t one = Math::make_half_float(1.0f);
-		GLuint default_color = (uint32_t(one) << 16) | one;
-		GLuint default_custom = (uint32_t(zero) << 16) | zero;
-		glVertexAttribI4ui(p_attrib_base_index + 3, default_color, default_color, default_custom, default_custom);
-	}
+	state.known = true;
+	state.enabled = enabled;
+	state.buffer = p_instance_buffer;
+	state.buffer_epoch = instance_buffer_epoch;
+	state.stride = p_stride;
+}
+
+void MeshStorage::set_default_instance_color(bool p_previous) {
+	uint16_t zero = Math::make_half_float(0.0f);
+	uint16_t one = Math::make_half_float(1.0f);
+	GLuint default_color = (uint32_t(one) << 16) | one;
+	GLuint default_custom = (uint32_t(zero) << 16) | zero;
+	glVertexAttribI4ui((p_previous ? PREV_INSTANCE_ATTRIB_BASE : INSTANCE_ATTRIB_BASE) + INSTANCE_ATTRIB_COUNT - 1, default_color, default_color, default_custom, default_custom);
 }
 
 /* SKELETON API */

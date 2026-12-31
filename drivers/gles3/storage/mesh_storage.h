@@ -70,6 +70,14 @@ struct Mesh {
 		uint32_t attribute_buffer_size = 0;
 		uint32_t skin_buffer_size = 0;
 
+		struct InstanceAttribs {
+			bool known = true;
+			uint32_t enabled = 0;
+			GLuint buffer = 0;
+			uint32_t buffer_epoch = 0;
+			uint32_t stride = 0;
+		};
+
 		// Cache vertex arrays so they can be created
 		struct Version {
 			uint32_t input_mask = 0;
@@ -77,6 +85,9 @@ struct Mesh {
 			uint32_t current_vertex_buffer = 0;
 			uint32_t prev_vertex_buffer = 0;
 			GLuint vertex_array = 0;
+			GLuint index_buffer = 0;
+			InstanceAttribs instance_attribs;
+			InstanceAttribs prev_instance_attribs;
 
 			Attrib attribs[RSE::ARRAY_MAX];
 		};
@@ -255,6 +266,21 @@ private:
 
 	void _mesh_surface_generate_version_for_input_mask(Mesh::Surface::Version &v, Mesh::Surface *s, uint64_t p_input_mask, bool p_uses_motion_vectors, MeshInstance::Surface *mis = nullptr, int p_current_vertex_buffer = 0, int p_prev_vertex_buffer = 0);
 	void _mesh_surface_clear(Mesh *mesh, int p_surface);
+
+	uint32_t instance_buffer_epoch = 0;
+
+	static constexpr uint32_t INSTANCE_ATTRIB_COUNT = 4;
+	static constexpr uint32_t INSTANCE_ATTRIB_BASE = 12;
+	static constexpr uint32_t PREV_INSTANCE_ATTRIB_BASE = 18;
+
+	void _version_disable_instance_attribs(Mesh::Surface::Version *p_version);
+
+	_FORCE_INLINE_ void _version_forget_draw_state(Mesh::Surface::Version *p_version) {
+		version_clear_instance_attribs(p_version);
+		p_version->index_buffer = 0;
+		p_version->instance_attribs.known = false;
+		p_version->prev_instance_attribs.known = false;
+	}
 
 	/* Mesh Instance API */
 
@@ -439,6 +465,12 @@ public:
 
 	// Use this to cache Vertex Array Objects so they are only generated once
 	_FORCE_INLINE_ void mesh_surface_get_vertex_arrays_and_format(void *p_surface, uint64_t p_input_mask, bool p_uses_motion_vectors, GLuint &r_vertex_array_gl) {
+		Mesh::Surface::Version *version = mesh_surface_get_version(p_surface, p_input_mask, p_uses_motion_vectors);
+		_version_forget_draw_state(version);
+		r_vertex_array_gl = version->vertex_array;
+	}
+
+	_FORCE_INLINE_ Mesh::Surface::Version *mesh_surface_get_version(void *p_surface, uint64_t p_input_mask, bool p_uses_motion_vectors) {
 		Mesh::Surface *s = reinterpret_cast<Mesh::Surface *>(p_surface);
 
 		s->version_lock.lock();
@@ -450,9 +482,8 @@ public:
 				continue;
 			}
 			// We have this version, hooray.
-			r_vertex_array_gl = s->versions[i].vertex_array;
 			s->version_lock.unlock();
-			return;
+			return &s->versions[i];
 		}
 
 		uint32_t version = s->version_count;
@@ -461,9 +492,8 @@ public:
 
 		_mesh_surface_generate_version_for_input_mask(s->versions[version], s, p_input_mask, p_uses_motion_vectors);
 
-		r_vertex_array_gl = s->versions[version].vertex_array;
-
 		s->version_lock.unlock();
+		return &s->versions[version];
 	}
 
 	/* MESH INSTANCE API */
@@ -479,13 +509,21 @@ public:
 	virtual void mesh_instance_set_canvas_item_transform(RID p_mesh_instance, const Transform2D &p_transform) override;
 	virtual void update_mesh_instances() override;
 
+	_FORCE_INLINE_ void mesh_instance_surface_get_vertex_arrays_and_format(RID p_mesh_instance, uint32_t p_surface_index, uint64_t p_input_mask, bool p_uses_motion_vectors, GLuint &r_vertex_array_gl) {
+		Mesh::Surface::Version *version = mesh_instance_surface_get_version(p_mesh_instance, p_surface_index, p_input_mask, p_uses_motion_vectors);
+		if (version) {
+			_version_forget_draw_state(version);
+			r_vertex_array_gl = version->vertex_array;
+		}
+	}
+
 	// TODO: considering hashing versions with multimesh buffer RID.
 	// Doing so would allow us to avoid specifying multimesh buffer pointers every frame and may improve performance.
-	_FORCE_INLINE_ void mesh_instance_surface_get_vertex_arrays_and_format(RID p_mesh_instance, uint32_t p_surface_index, uint64_t p_input_mask, bool p_uses_motion_vectors, GLuint &r_vertex_array_gl) {
+	_FORCE_INLINE_ Mesh::Surface::Version *mesh_instance_surface_get_version(RID p_mesh_instance, uint32_t p_surface_index, uint64_t p_input_mask, bool p_uses_motion_vectors) {
 		MeshInstance *mi = mesh_instance_owner.get_or_null(p_mesh_instance);
-		ERR_FAIL_NULL(mi);
+		ERR_FAIL_NULL_V(mi, nullptr);
 		Mesh *mesh = mi->mesh;
-		ERR_FAIL_UNSIGNED_INDEX(p_surface_index, mesh->surface_count);
+		ERR_FAIL_UNSIGNED_INDEX_V(p_surface_index, mesh->surface_count, nullptr);
 
 		MeshInstance::Surface *mis = &mi->surfaces[p_surface_index];
 		Mesh::Surface *s = mesh->surfaces[p_surface_index];
@@ -509,9 +547,8 @@ public:
 			}
 
 			//we have this version, hooray
-			r_vertex_array_gl = mis->versions[i].vertex_array;
 			s->version_lock.unlock();
-			return;
+			return &mis->versions[i];
 		}
 
 		uint32_t version = mis->version_count;
@@ -520,10 +557,24 @@ public:
 
 		_mesh_surface_generate_version_for_input_mask(mis->versions[version], s, p_input_mask, p_uses_motion_vectors, mis, current_buffer, previous_buffer);
 
-		r_vertex_array_gl = mis->versions[version].vertex_array;
-
 		s->version_lock.unlock();
+		return &mis->versions[version];
 	}
+
+	_FORCE_INLINE_ void version_set_index_buffer(Mesh::Surface::Version *p_version, GLuint p_index_buffer) {
+		if (p_version->index_buffer != p_index_buffer) {
+			glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, p_index_buffer);
+			p_version->index_buffer = p_index_buffer;
+		}
+	}
+
+	_FORCE_INLINE_ void version_clear_instance_attribs(Mesh::Surface::Version *p_version) {
+		if (unlikely(p_version->instance_attribs.enabled || p_version->prev_instance_attribs.enabled)) {
+			_version_disable_instance_attribs(p_version);
+		}
+	}
+
+	void version_set_instance_attribs(Mesh::Surface::Version *p_version, GLuint p_instance_buffer, uint32_t p_stride, bool p_uses_format_2d, bool p_has_color_or_custom_data, bool p_previous = false);
 
 	/* MULTIMESH API */
 
@@ -564,7 +615,8 @@ public:
 	void _update_dirty_multimeshes();
 	void _update_dirty_multimesh(MultiMesh *p_multimesh, bool p_uses_motion_vectors);
 
-	void multimesh_vertex_attrib_setup(GLuint p_instance_buffer, uint32_t p_stride, bool p_uses_format_2d, bool p_has_color_or_custom_data, int p_attrib_base_index);
+	void instance_buffer_freed() { instance_buffer_epoch++; }
+	static void set_default_instance_color(bool p_previous = false);
 
 	_FORCE_INLINE_ RSE::MultimeshTransformFormat multimesh_get_transform_format(RID p_multimesh) const {
 		MultiMesh *multimesh = multimesh_owner.get_or_null(p_multimesh);
