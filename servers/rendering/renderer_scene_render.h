@@ -283,6 +283,7 @@ public:
 	struct RenderShadowData {
 		RID light;
 		int pass = 0;
+		Rect2 visible_rect;
 		PagedArray<RenderGeometryInstance *> instances;
 	};
 

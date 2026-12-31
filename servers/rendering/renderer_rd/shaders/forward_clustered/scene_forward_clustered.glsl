@@ -878,6 +878,11 @@ void main() {
 #include "../half_inc.glsl"
 #include "scene_forward_clustered_inc.glsl"
 
+#if defined(MODE_RENDER_NORMAL_ROUGHNESS) && !defined(DEPTH_USED) && !defined(DISCARD_USED) && !defined(ALPHA_SCISSOR_USED) && !defined(ALPHA_HASH_USED) && !defined(ALPHA_ANTIALIASING_EDGE_USED) && !defined(USE_OPAQUE_PREPASS)
+#define SAMPLER_LINEAR_WITH_MIPMAPS_ANISOTROPIC_CLAMP prepass_sampler_clamp
+#define SAMPLER_LINEAR_WITH_MIPMAPS_ANISOTROPIC_REPEAT prepass_sampler_repeat
+#endif
+
 /* Varyings */
 
 #if defined(TEXTURE_STREAMING) && !defined(MODE_RENDER_DEPTH) && (defined(UV_USED) || defined(STREAMING_LOD_USED))
@@ -2450,11 +2455,11 @@ void fragment_shader(in SceneData scene_data) {
 							float range_begin = directional_lights.data[i].shadow_range_begin.x;
 							float test_radius = (range_pos - range_begin) * directional_lights.data[i].softshadow_angle;
 							vec2 tex_scale = directional_lights.data[i].uv_scale1 * test_radius;
-							shadow = sample_directional_soft_shadow(directional_shadow_atlas, pssm_coord.xyz, tex_scale * directional_lights.data[i].soft_shadow_scale, scene_data.taa_frame_count);
+							shadow = sample_directional_soft_shadow(directional_shadow_atlas, pssm_coord.xyz, tex_scale * directional_lights.data[i].soft_shadow_scale, get_receiver_depth_slope(directional_lights.data[i].shadow_matrix1, geo_normal, light_dir, directional_lights.data[i].softshadow_angle * directional_lights.data[i].soft_shadow_scale), scene_data.taa_frame_count);
 							blend_count++;
 						}
 
-						if (blend_count < blend_max && depth_z < directional_lights.data[i].shadow_split_offsets.y) {
+						if (blend_count < blend_max && depth_z < directional_lights.data[i].shadow_split_offsets.y && (blend_count == 0 || depth_z > directional_lights.data[i].shadow_split_offsets.x * 0.9)) {
 							vec4 v = vec4(vertex, 1.0);
 
 							BIAS_FUNC(v, 1)
@@ -2466,20 +2471,20 @@ void fragment_shader(in SceneData scene_data) {
 							float range_begin = directional_lights.data[i].shadow_range_begin.y;
 							float test_radius = (range_pos - range_begin) * directional_lights.data[i].softshadow_angle;
 							vec2 tex_scale = directional_lights.data[i].uv_scale2 * test_radius;
-							float s = sample_directional_soft_shadow(directional_shadow_atlas, pssm_coord.xyz, tex_scale * directional_lights.data[i].soft_shadow_scale, scene_data.taa_frame_count);
+							float s = sample_directional_soft_shadow(directional_shadow_atlas, pssm_coord.xyz, tex_scale * directional_lights.data[i].soft_shadow_scale, get_receiver_depth_slope(directional_lights.data[i].shadow_matrix2, geo_normal, light_dir, directional_lights.data[i].softshadow_angle * directional_lights.data[i].soft_shadow_scale), scene_data.taa_frame_count);
 
 							if (blend_count == 0) {
 								shadow = s;
 							} else {
 								//blend
-								float blend = smoothstep(0.0, directional_lights.data[i].shadow_split_offsets.x, depth_z);
+								float blend = smoothstep(directional_lights.data[i].shadow_split_offsets.x * 0.9, directional_lights.data[i].shadow_split_offsets.x, depth_z);
 								shadow = mix(shadow, s, blend);
 							}
 
 							blend_count++;
 						}
 
-						if (blend_count < blend_max && depth_z < directional_lights.data[i].shadow_split_offsets.z) {
+						if (blend_count < blend_max && depth_z < directional_lights.data[i].shadow_split_offsets.z && (blend_count == 0 || depth_z > max(directional_lights.data[i].shadow_split_offsets.x, directional_lights.data[i].shadow_split_offsets.y * 0.9))) {
 							vec4 v = vec4(vertex, 1.0);
 
 							BIAS_FUNC(v, 2)
@@ -2491,20 +2496,20 @@ void fragment_shader(in SceneData scene_data) {
 							float range_begin = directional_lights.data[i].shadow_range_begin.z;
 							float test_radius = (range_pos - range_begin) * directional_lights.data[i].softshadow_angle;
 							vec2 tex_scale = directional_lights.data[i].uv_scale3 * test_radius;
-							float s = sample_directional_soft_shadow(directional_shadow_atlas, pssm_coord.xyz, tex_scale * directional_lights.data[i].soft_shadow_scale, scene_data.taa_frame_count);
+							float s = sample_directional_soft_shadow(directional_shadow_atlas, pssm_coord.xyz, tex_scale * directional_lights.data[i].soft_shadow_scale, get_receiver_depth_slope(directional_lights.data[i].shadow_matrix3, geo_normal, light_dir, directional_lights.data[i].softshadow_angle * directional_lights.data[i].soft_shadow_scale), scene_data.taa_frame_count);
 
 							if (blend_count == 0) {
 								shadow = s;
 							} else {
 								//blend
-								float blend = smoothstep(directional_lights.data[i].shadow_split_offsets.x, directional_lights.data[i].shadow_split_offsets.y, depth_z);
+								float blend = smoothstep(max(directional_lights.data[i].shadow_split_offsets.x, directional_lights.data[i].shadow_split_offsets.y * 0.9), directional_lights.data[i].shadow_split_offsets.y, depth_z);
 								shadow = mix(shadow, s, blend);
 							}
 
 							blend_count++;
 						}
 
-						if (blend_count < blend_max && depth_z < directional_lights.data[i].shadow_split_offsets.w) {
+						if (blend_count < blend_max && depth_z < directional_lights.data[i].shadow_split_offsets.w && (blend_count == 0 || depth_z > max(directional_lights.data[i].shadow_split_offsets.y, directional_lights.data[i].shadow_split_offsets.z * 0.9))) {
 							vec4 v = vec4(vertex, 1.0);
 
 							BIAS_FUNC(v, 3)
@@ -2516,13 +2521,13 @@ void fragment_shader(in SceneData scene_data) {
 							float range_begin = directional_lights.data[i].shadow_range_begin.w;
 							float test_radius = (range_pos - range_begin) * directional_lights.data[i].softshadow_angle;
 							vec2 tex_scale = directional_lights.data[i].uv_scale4 * test_radius;
-							float s = sample_directional_soft_shadow(directional_shadow_atlas, pssm_coord.xyz, tex_scale * directional_lights.data[i].soft_shadow_scale, scene_data.taa_frame_count);
+							float s = sample_directional_soft_shadow(directional_shadow_atlas, pssm_coord.xyz, tex_scale * directional_lights.data[i].soft_shadow_scale, get_receiver_depth_slope(directional_lights.data[i].shadow_matrix4, geo_normal, light_dir, directional_lights.data[i].softshadow_angle * directional_lights.data[i].soft_shadow_scale), scene_data.taa_frame_count);
 
 							if (blend_count == 0) {
 								shadow = s;
 							} else {
 								//blend
-								float blend = smoothstep(directional_lights.data[i].shadow_split_offsets.y, directional_lights.data[i].shadow_split_offsets.z, depth_z);
+								float blend = smoothstep(max(directional_lights.data[i].shadow_split_offsets.y, directional_lights.data[i].shadow_split_offsets.z * 0.9), directional_lights.data[i].shadow_split_offsets.z, depth_z);
 								shadow = mix(shadow, s, blend);
 							}
 						}

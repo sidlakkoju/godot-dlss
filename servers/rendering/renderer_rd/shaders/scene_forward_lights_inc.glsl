@@ -407,10 +407,19 @@ half sample_omni_pcf_shadow(texture2D shadow, float blur_scale, vec2 coord, vec4
 	return half(avg * (1.0 / float(sc_soft_shadow_samples())));
 }
 
-half sample_directional_soft_shadow(texture2D shadow, vec3 pssm_coord, vec2 tex_scale, float taa_frame_count) {
+vec2 get_receiver_depth_slope(mat4 shadow_matrix, vec3 normal, vec3 light_dir, float light_size) {
+	mat3 axes = transpose(mat3(shadow_matrix));
+	vec2 tilt = vec2(dot(normal, axes[0]) / dot(axes[0], axes[0]), dot(normal, axes[1]) / dot(axes[1], axes[1]));
+	float facing = dot(normal, light_dir);
+	float limit = clamp(light_size, 0.0001, 0.05);
+	return -tilt * dot(axes[2], light_dir) * facing / max(facing * facing, limit * limit);
+}
+
+half sample_directional_soft_shadow(texture2D shadow, vec3 pssm_coord, vec2 tex_scale, vec2 receiver_depth_slope, float taa_frame_count) {
 	//find blocker
-	float blocker_count = 0.0;
-	float blocker_average = 0.0;
+	float blocker_average = textureLod(sampler2D(shadow, SAMPLER_LINEAR_CLAMP), pssm_coord.xy, 0.0).r;
+	float blocker_count = blocker_average > pssm_coord.z ? 1.0 : 0.0;
+	blocker_average *= blocker_count;
 
 	mat2 disk_rotation;
 	{
@@ -422,9 +431,9 @@ half sample_directional_soft_shadow(texture2D shadow, vec3 pssm_coord, vec2 tex_
 
 	SPEC_CONSTANT_LOOP_ANNOTATION
 	for (uint i = 0; i < sc_directional_penumbra_shadow_samples(); i++) {
-		vec2 suv = pssm_coord.xy + (disk_rotation * scene_data_block.data.directional_penumbra_shadow_kernel[i].xy) * tex_scale;
-		float d = textureLod(sampler2D(shadow, SAMPLER_LINEAR_CLAMP), suv, 0.0).r;
-		if (d > pssm_coord.z) {
+		vec2 offset = (disk_rotation * scene_data_block.data.directional_penumbra_shadow_kernel[i].xy) * tex_scale;
+		float d = textureLod(sampler2D(shadow, SAMPLER_LINEAR_CLAMP), pssm_coord.xy + offset, 0.0).r;
+		if (d > pssm_coord.z + max(dot(offset, receiver_depth_slope), 0.0)) {
 			blocker_average += d;
 			blocker_count += 1.0;
 		}
@@ -433,15 +442,16 @@ half sample_directional_soft_shadow(texture2D shadow, vec3 pssm_coord, vec2 tex_
 	if (blocker_count > 0.0) {
 		//blockers found, do soft shadow
 		blocker_average /= blocker_count;
-		float penumbra = (-pssm_coord.z + blocker_average) / (1.0 - blocker_average);
+		float penumbra = (blocker_average - pssm_coord.z) / (1.0 - pssm_coord.z);
 		tex_scale *= penumbra;
 
 		float s = 0.0;
 
 		SPEC_CONSTANT_LOOP_ANNOTATION
 		for (uint i = 0; i < sc_directional_penumbra_shadow_samples(); i++) {
-			vec2 suv = pssm_coord.xy + (disk_rotation * scene_data_block.data.directional_penumbra_shadow_kernel[i].xy) * tex_scale;
-			s += textureProj(sampler2DShadow(shadow, shadow_sampler), vec4(suv, pssm_coord.z, 1.0));
+			vec2 offset = (disk_rotation * scene_data_block.data.directional_penumbra_shadow_kernel[i].xy) * tex_scale;
+			float receiver_depth = pssm_coord.z + max(dot(offset, receiver_depth_slope), 0.0);
+			s += textureProj(sampler2DShadow(shadow, shadow_sampler), vec4(pssm_coord.xy + offset, receiver_depth, 1.0));
 		}
 
 		return half(s / float(sc_directional_penumbra_shadow_samples()));
