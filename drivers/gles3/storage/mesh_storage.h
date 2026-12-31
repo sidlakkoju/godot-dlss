@@ -137,6 +137,14 @@ struct Mesh {
 		GLuint skeleton_vertex_array = 0;
 
 		RID material;
+
+		RenderingServerTypes::SurfaceData *recent_data = nullptr;
+		uint32_t recent_data_size = 0;
+		uint64_t recent_data_frame = 0;
+		SelfList<Surface> recent_data_element;
+
+		Surface() :
+				recent_data_element(this) {}
 	};
 
 	uint32_t blend_shape_count = 0;
@@ -267,6 +275,15 @@ private:
 	void _mesh_surface_generate_version_for_input_mask(Mesh::Surface::Version &v, Mesh::Surface *s, uint64_t p_input_mask, bool p_uses_motion_vectors, MeshInstance::Surface *mis = nullptr, int p_current_vertex_buffer = 0, int p_prev_vertex_buffer = 0);
 	void _mesh_surface_clear(Mesh *mesh, int p_surface);
 
+	static constexpr uint32_t RECENT_DATA_MAX_SIZE = 16 * 1024 * 1024;
+	static constexpr uint64_t RECENT_DATA_MAX_FRAMES = 2;
+
+	SelfList<Mesh::Surface>::List recent_data_list;
+	uint32_t recent_data_size = 0;
+
+	void _surface_keep_recent_data(Mesh::Surface *p_surface, const RenderingServerTypes::SurfaceData &p_data);
+	void _surface_drop_recent_data(Mesh::Surface *p_surface);
+
 	uint32_t instance_buffer_epoch = 0;
 
 	static constexpr uint32_t INSTANCE_ATTRIB_COUNT = 4;
@@ -347,6 +364,7 @@ public:
 	virtual RID mesh_surface_get_material(RID p_mesh, int p_surface) const override;
 
 	virtual RenderingServerTypes::SurfaceData mesh_get_surface(RID p_mesh, int p_surface) const override;
+	void drop_old_recent_data();
 
 	virtual RID mesh_surface_get_vertex_buffer_rd_rid(RID p_mesh, int p_surface) const override { return RID(); }
 	virtual RID mesh_surface_get_attribute_buffer_rd_rid(RID p_mesh, int p_surface) const override { return RID(); }

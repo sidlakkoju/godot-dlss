@@ -884,8 +884,11 @@ void ShaderGLES3::_initialize_version(Version *p_version) {
 	for (int i = 0; i < variant_count; i++) {
 		p_version->variants.push_back(AHashMap<uint64_t, Version::Specialization>());
 		Version::Specialization spec;
-		_compile_specialization(spec, i, p_version, specialization_default_mask);
+		_submit_specialization(spec, i, p_version, specialization_default_mask);
 		p_version->variants[i].insert(specialization_default_mask, spec);
+	}
+	for (int i = 0; i < variant_count; i++) {
+		_finish_specialization(*p_version->variants[i].getptr(specialization_default_mask), i, p_version, specialization_default_mask);
 	}
 	if (use_cache) {
 		_save_to_cache(p_version);

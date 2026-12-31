@@ -56,6 +56,9 @@ MeshStorage::MeshStorage() {
 }
 
 MeshStorage::~MeshStorage() {
+	while (recent_data_list.first()) {
+		_surface_drop_recent_data(recent_data_list.first()->self());
+	}
 	singleton = nullptr;
 	skeleton_shader.shader.version_free(skeleton_shader.shader_version);
 }
@@ -435,6 +438,12 @@ void MeshStorage::mesh_add_surface(RID p_mesh, const RenderingServerTypes::Surfa
 	mesh->surfaces[mesh->surface_count] = s;
 	mesh->surface_count++;
 
+#ifdef WEB_ENABLED
+	if (mesh->blend_shape_count == 0) {
+		_surface_keep_recent_data(s, new_surface);
+	}
+#endif
+
 	for (MeshInstance *mi : mesh->instances) {
 		_mesh_instance_add_surface(mi, mesh, mesh->surface_count - 1);
 	}
@@ -450,8 +459,47 @@ void MeshStorage::mesh_add_surface(RID p_mesh, const RenderingServerTypes::Surfa
 	mesh->material_cache.clear();
 }
 
+void MeshStorage::_surface_keep_recent_data(Mesh::Surface *p_surface, const RenderingServerTypes::SurfaceData &p_data) {
+	uint64_t size = p_data.vertex_data.size() + p_data.attribute_data.size() + p_data.skin_data.size() + p_data.index_data.size();
+	for (const RenderingServerTypes::SurfaceData::LOD &lod : p_data.lods) {
+		size += lod.index_data.size();
+	}
+	if (size > RECENT_DATA_MAX_SIZE) {
+		return;
+	}
+
+	p_surface->recent_data = memnew(RenderingServerTypes::SurfaceData(p_data));
+	p_surface->recent_data->material = RID();
+	p_surface->recent_data_size = size;
+	p_surface->recent_data_frame = RSG::rasterizer->get_frame_number();
+	recent_data_list.add_last(&p_surface->recent_data_element);
+	recent_data_size += size;
+
+	while (recent_data_size > RECENT_DATA_MAX_SIZE) {
+		_surface_drop_recent_data(recent_data_list.first()->self());
+	}
+}
+
+void MeshStorage::_surface_drop_recent_data(Mesh::Surface *p_surface) {
+	if (p_surface->recent_data) {
+		memdelete(p_surface->recent_data);
+		p_surface->recent_data = nullptr;
+		recent_data_list.remove(&p_surface->recent_data_element);
+		recent_data_size -= p_surface->recent_data_size;
+	}
+}
+
+void MeshStorage::drop_old_recent_data() {
+	const uint64_t frame = RSG::rasterizer->get_frame_number();
+	while (recent_data_list.first() && frame - recent_data_list.first()->self()->recent_data_frame >= RECENT_DATA_MAX_FRAMES) {
+		_surface_drop_recent_data(recent_data_list.first()->self());
+	}
+}
+
 void MeshStorage::_mesh_surface_clear(Mesh *mesh, int p_surface) {
 	Mesh::Surface &s = *mesh->surfaces[p_surface];
+
+	_surface_drop_recent_data(&s);
 
 	if (s.vertex_buffer != 0) {
 		GLES3::Utilities::get_singleton()->buffer_free_data(s.vertex_buffer);
@@ -544,6 +592,7 @@ void MeshStorage::mesh_surface_update_vertex_region(RID p_mesh, int p_surface, i
 
 	uint64_t data_size = p_data.size();
 	ERR_FAIL_COND(p_offset + data_size > mesh->surfaces[p_surface]->vertex_buffer_size);
+	_surface_drop_recent_data(mesh->surfaces[p_surface]);
 	const uint8_t *r = p_data.ptr();
 
 	glBindBuffer(GL_ARRAY_BUFFER, mesh->surfaces[p_surface]->vertex_buffer);
@@ -559,6 +608,7 @@ void MeshStorage::mesh_surface_update_attribute_region(RID p_mesh, int p_surface
 
 	uint64_t data_size = p_data.size();
 	ERR_FAIL_COND(p_offset + data_size > mesh->surfaces[p_surface]->attribute_buffer_size);
+	_surface_drop_recent_data(mesh->surfaces[p_surface]);
 	const uint8_t *r = p_data.ptr();
 
 	glBindBuffer(GL_ARRAY_BUFFER, mesh->surfaces[p_surface]->attribute_buffer);
@@ -574,6 +624,7 @@ void MeshStorage::mesh_surface_update_skin_region(RID p_mesh, int p_surface, int
 
 	uint64_t data_size = p_data.size();
 	ERR_FAIL_COND(p_offset + data_size > mesh->surfaces[p_surface]->skin_buffer_size);
+	_surface_drop_recent_data(mesh->surfaces[p_surface]);
 	const uint8_t *r = p_data.ptr();
 
 	glBindBuffer(GL_ARRAY_BUFFER, mesh->surfaces[p_surface]->skin_buffer);
@@ -589,6 +640,7 @@ void MeshStorage::mesh_surface_update_index_region(RID p_mesh, int p_surface, in
 
 	uint64_t data_size = p_data.size();
 	ERR_FAIL_COND(p_offset + data_size > mesh->surfaces[p_surface]->index_buffer_size);
+	_surface_drop_recent_data(mesh->surfaces[p_surface]);
 	const uint8_t *r = p_data.ptr();
 
 	glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, mesh->surfaces[p_surface]->index_buffer);
@@ -620,6 +672,10 @@ RenderingServerTypes::SurfaceData MeshStorage::mesh_get_surface(RID p_mesh, int 
 	ERR_FAIL_UNSIGNED_INDEX_V((uint32_t)p_surface, mesh->surface_count, RenderingServerTypes::SurfaceData());
 
 	Mesh::Surface &s = *mesh->surfaces[p_surface];
+
+	if (s.recent_data) {
+		return *s.recent_data;
+	}
 
 	RenderingServerTypes::SurfaceData sd;
 	sd.format = s.format;

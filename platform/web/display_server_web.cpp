@@ -1094,12 +1094,11 @@ void DisplayServerWeb::set_icon(const Ref<Image> &p_icon) {
 		png_meta.width = icon->get_width();
 		png_meta.height = icon->get_height();
 		png_meta.format = PNG_FORMAT_RGBA;
+		png_meta.flags = PNG_IMAGE_FLAG_FAST;
 
 		PackedByteArray png;
-		size_t len;
+		size_t len = PNG_IMAGE_PNG_SIZE_MAX(png_meta);
 		PackedByteArray data = icon->get_data();
-		ERR_FAIL_COND(!png_image_write_get_memory_size(png_meta, len, 0, data.ptr(), 0, nullptr));
-
 		png.resize(len);
 		ERR_FAIL_COND(!png_image_write_to_memory(&png_meta, png.ptrw(), &len, 0, data.ptr(), 0, nullptr));
 
@@ -1138,21 +1137,17 @@ DisplayServerWeb::DisplayServerWeb(const String &p_rendering_driver, DisplayServ
 	godot_js_os_request_quit_cb(request_quit_callback);
 
 #ifdef GLES3_ENABLED
-	bool webgl2_inited = false;
-	if (godot_js_display_has_webgl(2)) {
-		EmscriptenWebGLContextAttributes attributes;
-		emscripten_webgl_init_context_attributes(&attributes);
-		attributes.alpha = OS::get_singleton()->is_layered_allowed();
-		attributes.antialias = false;
-		attributes.majorVersion = 2;
+	EmscriptenWebGLContextAttributes attributes;
+	emscripten_webgl_init_context_attributes(&attributes);
+	attributes.alpha = OS::get_singleton()->is_layered_allowed();
+	attributes.antialias = false;
+	attributes.majorVersion = 2;
 #ifdef PROXY_TO_PTHREAD_ENABLED
-		attributes.explicitSwapControl = true;
+	attributes.explicitSwapControl = true;
 #endif
 
-		webgl_ctx = emscripten_webgl_create_context(canvas_id, &attributes);
-		webgl2_inited = webgl_ctx && emscripten_webgl_make_context_current(webgl_ctx) == EMSCRIPTEN_RESULT_SUCCESS;
-	}
-	if (webgl2_inited) {
+	webgl_ctx = emscripten_webgl_create_context(canvas_id, &attributes);
+	if (webgl_ctx && emscripten_webgl_make_context_current(webgl_ctx) == EMSCRIPTEN_RESULT_SUCCESS) {
 		if (!emscripten_webgl_enable_extension(webgl_ctx, "OVR_multiview2")) {
 			print_verbose("Failed to enable WebXR extension.");
 		}

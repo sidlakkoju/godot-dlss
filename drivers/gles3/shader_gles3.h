@@ -249,7 +249,8 @@ protected:
 			} else {
 				// Compile on the spot
 				Version::Specialization s;
-				_compile_specialization(s, p_variant, version, p_specialization);
+				_submit_specialization(s, p_variant, version, p_specialization);
+				_finish_specialization(s, p_variant, version, p_specialization);
 				version->variants[p_variant].insert(p_specialization, s);
 				spec = version->variants[p_variant].getptr(p_specialization);
 				if (shader_cache_dir_valid) {
