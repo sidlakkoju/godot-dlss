@@ -280,9 +280,67 @@ static void _display_error_with_code(const String &p_error, const String &p_code
 	ERR_PRINT(p_error);
 }
 
-void ShaderGLES3::_get_uniform_locations(Version::Specialization &spec, Version *p_version) {
-	glUseProgram(spec.id);
+void ShaderGLES3::_use_program(GLuint p_program) {
+	glUseProgram(p_program);
+	bound_program = p_program;
+}
 
+int ShaderGLES3::_version_get_uniform(int p_which, RID p_version, int p_variant, uint64_t p_specialization) {
+	ERR_FAIL_INDEX_V(p_which, uniform_count, -1);
+	Version *version = version_owner.get_or_null(p_version);
+	ERR_FAIL_NULL_V(version, -1);
+	ERR_FAIL_INDEX_V(p_variant, int(version->variants.size()), -1);
+	Version::Specialization *spec = version->variants[p_variant].getptr(p_specialization);
+	ERR_FAIL_NULL_V(spec, -1);
+	ERR_FAIL_INDEX_V(p_which, int(spec->uniform_location.size()), -1);
+	spec->uniform_values[p_which].known = false;
+	return spec->uniform_location[p_which];
+}
+
+int ShaderGLES3::_version_get_changed_uniform(int p_which, RID p_version, int p_variant, uint64_t p_specialization, const void *p_value, uint32_t p_size) {
+	ERR_FAIL_INDEX_V(p_which, uniform_count, -1);
+	Version *version = version_owner.get_or_null(p_version);
+	ERR_FAIL_NULL_V(version, -1);
+	ERR_FAIL_INDEX_V(p_variant, int(version->variants.size()), -1);
+	Version::Specialization *spec = version->variants[p_variant].getptr(p_specialization);
+	ERR_FAIL_NULL_V(spec, -1);
+	ERR_FAIL_INDEX_V(p_which, int(spec->uniform_location.size()), -1);
+
+	const GLint location = spec->uniform_location[p_which];
+	if (location < 0) {
+		return -1;
+	}
+	if (unlikely(spec->id != bound_program)) {
+		uniform_values_epoch++;
+		return location;
+	}
+	if (unlikely(spec->uniform_values_epoch != uniform_values_epoch)) {
+		for (Version::UniformValue &value : spec->uniform_values) {
+			value.known = false;
+		}
+		spec->uniform_values_epoch = uniform_values_epoch;
+	}
+
+	Version::UniformValue &value = spec->uniform_values[p_which];
+	if (value.size != p_size) {
+		value.offset = spec->uniform_value_data.size();
+		value.size = p_size;
+		spec->uniform_value_data.resize(value.offset + p_size);
+	} else if (value.known && memcmp(&spec->uniform_value_data[value.offset], p_value, p_size) == 0) {
+		return -1;
+	}
+	memcpy(&spec->uniform_value_data[value.offset], p_value, p_size);
+	value.known = true;
+	return location;
+}
+
+void ShaderGLES3::_get_uniform_locations(Version::Specialization &spec, Version *p_version) {
+	_use_program(spec.id);
+
+	spec.uniform_values.clear();
+	spec.uniform_values.resize(uniform_count);
+	spec.uniform_value_data.clear();
+	spec.uniform_values_epoch = uniform_values_epoch;
 	spec.uniform_location.resize(uniform_count);
 	for (int i = 0; i < uniform_count; i++) {
 		spec.uniform_location[i] = glGetUniformLocation(spec.id, uniform_names[i]);
@@ -319,7 +377,7 @@ void ShaderGLES3::_get_uniform_locations(Version::Specialization &spec, Version 
 		glUniform1iv(location, texture_uniform_bindings.size(), texture_uniform_bindings.ptr());
 	}
 
-	glUseProgram(0);
+	unbind_program();
 }
 
 void ShaderGLES3::_set_feedback_varyings(GLuint p_program, uint64_t p_specialization) {
@@ -826,8 +884,11 @@ void ShaderGLES3::_initialize_version(Version *p_version) {
 	for (int i = 0; i < variant_count; i++) {
 		p_version->variants.push_back(AHashMap<uint64_t, Version::Specialization>());
 		Version::Specialization spec;
-		_compile_specialization(spec, i, p_version, specialization_default_mask);
+		_submit_specialization(spec, i, p_version, specialization_default_mask);
 		p_version->variants[i].insert(specialization_default_mask, spec);
+	}
+	for (int i = 0; i < variant_count; i++) {
+		_finish_specialization(*p_version->variants[i].getptr(specialization_default_mask), i, p_version, specialization_default_mask);
 	}
 	if (use_cache) {
 		_save_to_cache(p_version);
@@ -948,6 +1009,8 @@ LocalVector<ShaderGLES3::PendingSpecialization> ShaderGLES3::pending_specializat
 bool ShaderGLES3::defer_compilation = false;
 uint32_t ShaderGLES3::deferred_draw_count = 0;
 uint64_t ShaderGLES3::last_deferred_usec = 0;
+GLuint ShaderGLES3::bound_program = 0;
+uint32_t ShaderGLES3::uniform_values_epoch = 0;
 bool ShaderGLES3::shader_cache_save_compressed = true;
 bool ShaderGLES3::shader_cache_save_compressed_zstd = true;
 bool ShaderGLES3::shader_cache_save_debug = true;

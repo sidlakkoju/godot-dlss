@@ -181,6 +181,12 @@ TextureStorage::TextureStorage() {
 			texture_2d_initialize(default_gl_textures[DEFAULT_GL_TEXTURE_ANISO], image);
 		}
 
+		for (const RID &texture : default_gl_textures) {
+			if (texture.is_valid()) {
+				get_texture(texture)->is_single_color = true;
+			}
+		}
+
 		{
 			default_gl_textures[DEFAULT_GL_TEXTURE_EXT] = texture_allocate();
 			texture_external_initialize(default_gl_textures[DEFAULT_GL_TEXTURE_EXT], 1, 1, 0);

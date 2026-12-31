@@ -162,6 +162,7 @@ struct Texture {
 	bool is_proxy = false;
 	bool is_from_native_handle = false;
 	bool is_render_target = false;
+	bool is_single_color = false;
 
 	RID proxy_to;
 	LocalVector<RID> proxies;
@@ -252,8 +253,11 @@ struct Texture {
 	}
 
 	// texture state
+	bool gl_has_sampling(RSE::CanvasItemTextureFilter p_filter, RSE::CanvasItemTextureRepeat p_repeat) const {
+		return is_single_color || (p_filter == state_filter && p_repeat == state_repeat);
+	}
 	void gl_set_filter(RSE::CanvasItemTextureFilter p_filter) {
-		if (p_filter == state_filter) {
+		if (p_filter == state_filter || is_single_color) {
 			return;
 		}
 		Config *config = Config::get_singleton();
@@ -320,7 +324,7 @@ struct Texture {
 		}
 	}
 	void gl_set_repeat(RSE::CanvasItemTextureRepeat p_repeat) {
-		if (p_repeat == state_repeat) {
+		if (p_repeat == state_repeat || is_single_color) {
 			return;
 		}
 		state_repeat = p_repeat;

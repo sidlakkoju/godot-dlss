@@ -81,15 +81,27 @@ The build leaves these files in `bin/` next to the engine:
 
 ### Web export template
 
-The fork also has changes that make Web games start faster. The `Web template`
-workflow builds the template for GDExtension without threads. To build one
-yourself, activate Emscripten 6.0.12 and run:
+The fork also has changes that make Web games load a smaller engine, start faster
+and make fewer WebGL calls. The `Web template` workflow builds two templates for
+GDExtension without threads:
+
+- `web_dlink_nothreads_release.zip` works for any game.
+- `web_dlink_nothreads_roadster_racing_release.zip` is a third smaller. It leaves
+  out everything the game Roadster Racing doesn't use, so most other games won't
+  run with it. The list is in `misc/build_profiles`. Edit it by hand: the editor
+  would drop the options it doesn't know.
+
+To build the first one yourself, activate Emscripten 6.0.12 and run:
 
 ```sh
 python misc/scripts/build_web_template.py web_dlink_nothreads_release.zip
 ```
 
-The workflow prints the SHA-256 of its file. Yours can differ, because the engine
+To build a smaller one for your own game, save a profile in **Project > Tools >
+Engine Compilation Configuration Editor** and add `build_profile=<file>` to the
+command.
+
+The workflow prints the SHA-256 of its files. Yours can differ, because the engine
 embeds data that Python compresses, and zlib versions compress differently.
 
 ## Using DLSS in a project

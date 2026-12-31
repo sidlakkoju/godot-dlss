@@ -241,6 +241,33 @@ MaterialData *_create_sky_material_func(ShaderData *p_shader);
 
 /* Scene Materials */
 
+struct BoundTextures {
+	static constexpr int MAX_UNITS = 32;
+
+	bool needs_bind(int p_unit, GLenum p_target, GLuint p_texture) {
+		if (p_unit >= MAX_UNITS) {
+			return true;
+		}
+		if (targets[p_unit] == p_target && textures[p_unit] == p_texture) {
+			return false;
+		}
+		targets[p_unit] = p_target;
+		textures[p_unit] = p_texture;
+		return true;
+	}
+
+	void bind(int p_unit, GLenum p_target, GLuint p_texture) {
+		if (needs_bind(p_unit, p_target, p_texture)) {
+			glActiveTexture(GL_TEXTURE0 + p_unit);
+			glBindTexture(p_target, p_texture);
+		}
+	}
+
+private:
+	GLenum targets[MAX_UNITS] = {};
+	GLuint textures[MAX_UNITS] = {};
+};
+
 struct SceneShaderData : public ShaderData {
 	enum BlendMode { // Used internally.
 		BLEND_MODE_MIX,
@@ -371,6 +398,7 @@ struct SceneMaterialData : public MaterialData {
 	virtual void set_next_pass(RID p_pass);
 	virtual void update_parameters(const HashMap<StringName, Variant> &p_parameters, bool p_uniform_dirty, bool p_textures_dirty);
 	virtual void bind_uniforms();
+	void bind_uniforms(BoundTextures &r_bound_textures);
 	virtual ~SceneMaterialData();
 };
 
